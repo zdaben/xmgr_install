@@ -343,8 +343,21 @@ measure_dns_ms() {
 }
 
 apply_system_dns() {
-    local dns1="$1"
-    local dns2="${2:-}"
+    local servers=()
+    local s
+    for s in "$@"; do
+        [ -n "$s" ] && servers+=("$s")
+    done
+    if [ ${#servers[@]} -eq 0 ]; then
+        echo -e "${red}[错误] 未提供有效 DNS 地址。${plain}"
+        return 1
+    fi
+    local dns_line="${servers[*]}"
+    local dns_desc="${servers[0]}"
+    local idx
+    for (( idx=1; idx<${#servers[@]}; idx++ )); do
+        dns_desc+=" , ${servers[$idx]}"
+    done
     local ts
     ts=$(date +%Y%m%d_%H%M%S)
     mkdir -p /var/backups
@@ -365,7 +378,7 @@ apply_system_dns() {
         mkdir -p "$(dirname "$RESOLVED_DROPIN")"
         cat > "$RESOLVED_DROPIN" <<EOF
 [Resolve]
-DNS=${dns1}${dns2:+ ${dns2}}
+DNS=${dns_line}
 FallbackDNS=1.1.1.1 8.8.8.8
 Domains=~.
 EOF
@@ -373,7 +386,7 @@ EOF
         sleep 1
 
         if dig +time=2 +tries=1 +short example.com "$test_type" 2>/dev/null | grep -qE '^[0-9a-fA-F.:]+$'; then
-            echo -e "${green}[成功] 已通过 systemd-resolved drop-in 切换 DNS 为: ${dns1}${dns2:+ , ${dns2}}${plain}"
+            echo -e "${green}[成功] 已通过 systemd-resolved drop-in 切换 DNS 为: ${dns_desc}${plain}"
             echo -e "策略说明: ${cyan}已设置 Domains=~. 优先接管全局解析（覆盖 DHCP Per-Link DNS）${plain}"
             [ "$had_dropin" -eq 1 ] && echo -e "备份路径: ${cyan}${bak_dropin}${plain}"
             echo -e "配置文件: ${cyan}${RESOLVED_DROPIN}${plain}"
@@ -413,8 +426,9 @@ EOF
     if [ -f /etc/resolv.conf ]; then
         grep -E '^[[:space:]]*(search|domain|options)[[:space:]]+' /etc/resolv.conf > "$tmp_resolv" 2>/dev/null || true
     fi
-    echo "nameserver ${dns1}" >> "$tmp_resolv"
-    [ -n "$dns2" ] && echo "nameserver ${dns2}" >> "$tmp_resolv"
+    for s in "${servers[@]}"; do
+        echo "nameserver ${s}" >> "$tmp_resolv"
+    done
 
     if ! cat "$tmp_resolv" > /etc/resolv.conf 2>/dev/null; then
         rm -f "$tmp_resolv"
@@ -424,7 +438,7 @@ EOF
     rm -f "$tmp_resolv"
 
     if dig +time=2 +tries=1 +short example.com "$test_type" 2>/dev/null | grep -qE '^[0-9a-fA-F.:]+$'; then
-        echo -e "${green}[成功] 已切换系统 DNS 为: ${dns1}${dns2:+ , ${dns2}}${plain}"
+        echo -e "${green}[成功] 已切换系统 DNS 为: ${dns_desc}${plain}"
         echo -e "备份路径: ${cyan}${bak_resolv}${plain}"
         echo -e "${yellow}[提示] 如服务器重启后被 DHCP / cloud-init 覆盖，可自行调整 cloud-init/netplan 或手动执行 chattr +i /etc/resolv.conf。${plain}"
         return 0
@@ -604,21 +618,28 @@ check_and_optimize_dns() {
 
     if [ "$caller" = "standalone" ]; then
         echo ""
-        local def_dns_opt="1"
+        local def_dns_opt="2"
         if [ "$need_switch" -eq 1 ]; then
             echo -e "${yellow}[建议] ${reason}${plain}"
-            def_dns_opt="2"
         else
             echo -e "${green}[通过] 当前 DNS (${cur_primary}: ${cur_best_ms} ms) 延迟良好。${plain}"
         fi
         if [ "$has_private_dns" -eq 1 ]; then
             echo -e "${red}[警告] 检测到当前使用云厂商/内网 DNS！切换为公共 DNS（含 systemd-resolved Domains=~.）可能导致内网域名或内网镜像源无法解析，请确认无需内网 DNS 后再切换。${plain}"
         fi
+        local google_defaults=()
+        [ "$has_v4" -eq 1 ] && google_defaults+=("8.8.8.8" "8.8.4.4")
+        [ "$has_v6" -eq 1 ] && google_defaults+=("2001:4860:4860::8888" "2001:4860:4860::8844")
+        local google_desc="${google_defaults[0]}"
+        local g_idx
+        for (( g_idx=1; g_idx<${#google_defaults[@]}; g_idx++ )); do
+            google_desc+=" / ${google_defaults[$g_idx]}"
+        done
         local target_desc="${best1} ($(dns_provider_label "$best1"), ${best1_ms} ms)"
         [ -n "$best2" ] && target_desc+="，备用: ${best2} ($(dns_provider_label "$best2"), ${best2_ms} ms)"
         echo -e "  [${green}1${plain}] 保持当前 DNS (${cur_primary:-未配置}${cur_best_ms:+, ${cur_best_ms} ms})"
         echo -e "  [${green}2${plain}] 切换为最优推荐: ${target_desc}"
-        echo -e "  [${green}3${plain}] 手动输入自定义 DNS（主 + 可选备）"
+        echo -e "  [${green}3${plain}] 恢复默认 Google DNS (${google_desc})"
         local dns_opt
         read -p "请选择系统 DNS 操作 [默认: ${def_dns_opt}]: " dns_opt
         dns_opt=${dns_opt:-$def_dns_opt}
@@ -627,21 +648,7 @@ check_and_optimize_dns() {
                 apply_system_dns "$best1" "$best2" || true
                 ;;
             3)
-                local custom_dns1="" custom_dns2=""
-                read -p "  请输入主 DNS IP (直接回车取消): " custom_dns1
-                custom_dns1=$(echo "$custom_dns1" | xargs)
-                if [ -n "$custom_dns1" ]; then
-                    read -p "  请输入备用 DNS IP (可选，直接回车跳过): " custom_dns2
-                    custom_dns2=$(echo "$custom_dns2" | xargs)
-                    if [[ "$custom_dns1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$|^[0-9a-fA-F:]+$ ]] \
-                        && { [ -z "$custom_dns2" ] || [[ "$custom_dns2" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$|^[0-9a-fA-F:]+$ ]]; }; then
-                        apply_system_dns "$custom_dns1" "$custom_dns2" || true
-                    else
-                        echo -e "  ${red}[错误] DNS IP 格式无效，已保留现有配置。${plain}"
-                    fi
-                else
-                    echo -e "${green}[信息] 已保留现有 DNS 配置。${plain}"
-                fi
+                apply_system_dns "${google_defaults[@]}" || true
                 ;;
             *)
                 echo -e "${green}[信息] 已保留现有 DNS 配置。${plain}"
