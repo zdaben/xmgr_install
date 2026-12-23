@@ -113,6 +113,11 @@ net.ipv4.tcp_congestion_control = bbr
 EOF
         sysctl --system >/dev/null 2>&1 || sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1 || true
     fi
+    local cur_cc
+    cur_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
+    if [ "$cur_cc" != "bbr" ]; then
+        echo -e "${yellow}[提示] BBR 拥塞控制未生效（当前: ${cur_cc}），可能受内核版本或虚拟化环境限制。${plain}"
+    fi
 }
 
 # 安装或升级 Xray-core 官方内核
@@ -224,7 +229,7 @@ random_high_port() {
 resolve_domain_ips() {
     local domain="$1"
     DOM_IP4=$(getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1; exit}')
-    DOM_IP6=$(getent ahostsv6 "$domain" 2>/dev/null | awk '{print $1; exit}')
+    DOM_IP6=$(getent ahostsv6 "$domain" 2>/dev/null | awk '{print $1}' | grep -v '^::ffff:' | head -n 1 || true)
 }
 
 is_domain_v4_only_for_vps() {
@@ -275,21 +280,38 @@ get_current_dns_servers() {
     [ -n "$servers" ] && printf '%s\n' "$servers"
 }
 
+is_private_dns_ip() {
+    local ip="$1"
+    [[ "$ip" =~ ^10\. ]] \
+        || [[ "$ip" =~ ^192\.168\. ]] \
+        || [[ "$ip" =~ ^169\.254\. ]] \
+        || [[ "$ip" =~ ^172\.(1[6-9]|2[0-9]|3[0-1])\. ]] \
+        || [[ "$ip" =~ ^[fF][cCdD][0-9a-fA-F]{0,2}: ]] \
+        || [[ "$ip" =~ ^[fF][eE]80: ]]
+}
+
 dns_provider_label() {
     case "$1" in
         1.1.1.1|1.0.0.1|2606:4700:4700::1111) echo "Cloudflare" ;;
         8.8.8.8|8.8.4.4|2001:4860:4860::8888) echo "Google" ;;
         9.9.9.9|2620:fe::fe)                  echo "Quad9" ;;
-        *)                                    echo "当前系统" ;;
+        *)
+            if is_private_dns_ip "$1"; then
+                echo "内网 DNS"
+            else
+                echo "当前系统"
+            fi
+            ;;
     esac
 }
 
 measure_dns_ms() {
     local dns_ip="$1"
-    local sum=0 count=0 i out ms
+    local sum=0 count=0 dom out ms
 
-    for i in 1 2; do
-        out=$(dig +time=1 +tries=1 +noall +stats +answer @"$dns_ip" "www.cloudflare.com" A 2>/dev/null || true)
+    # 同时测试 Cloudflare 与非 Cloudflare 域名取均值，避免偏向单一厂商缓存
+    for dom in "www.cloudflare.com" "github.com"; do
+        out=$(dig +time=1 +tries=1 +noall +stats +answer @"$dns_ip" "$dom" A 2>/dev/null || true)
         if echo "$out" | grep -qE '[[:space:]]IN[[:space:]]+A[[:space:]]+'; then
             ms=$(echo "$out" | awk '/Query time:/ {print $4; exit}')
             if [[ "$ms" =~ ^[0-9]+$ ]]; then
@@ -331,12 +353,14 @@ apply_system_dns() {
 [Resolve]
 DNS=${dns1}${dns2:+ ${dns2}}
 FallbackDNS=1.1.1.1 8.8.8.8
+Domains=~.
 EOF
         systemctl restart systemd-resolved >/dev/null 2>&1 || true
         sleep 1
 
         if dig +time=2 +tries=1 +short example.com "$test_type" 2>/dev/null | grep -qE '^[0-9a-fA-F.:]+$'; then
             echo -e "${green}[成功] 已通过 systemd-resolved drop-in 切换 DNS 为: ${dns1}${dns2:+ , ${dns2}}${plain}"
+            echo -e "策略说明: ${cyan}已设置 Domains=~. 优先接管全局解析（覆盖 DHCP Per-Link DNS）${plain}"
             [ "$had_dropin" -eq 1 ] && echo -e "备份路径: ${cyan}${bak_dropin}${plain}"
             echo -e "配置文件: ${cyan}${RESOLVED_DROPIN}${plain}"
             return 0
@@ -350,6 +374,12 @@ EOF
         fi
         systemctl restart systemd-resolved >/dev/null 2>&1 || true
         return 1
+    fi
+
+    if [ -L /etc/resolv.conf ]; then
+        local resolv_target
+        resolv_target=$(readlink -f /etc/resolv.conf 2>/dev/null || echo "未知")
+        echo -e "${yellow}[提示] 检测到 /etc/resolv.conf 为软链接 (-> ${resolv_target})，可能由 NetworkManager / resolvconf 托管，直接写入在续租或重启后可能被覆盖。${plain}"
     fi
 
     if command -v lsattr >/dev/null 2>&1 && [ -f /etc/resolv.conf ] && [ ! -L /etc/resolv.conf ]; then
@@ -421,10 +451,11 @@ check_and_optimize_dns() {
     [ "$caller" = "standalone" ] && echo ""
     echo -e "${cyan}正在检测当前系统 DNS 与主流公共 DNS 的实际解析延迟...${plain}"
 
-    local cur_primary="" cur_best_ms="" cur_dns ms
+    local cur_primary="" cur_best_ms="" cur_dns ms has_private_dns=0
     declare -A measured_map=()
     for cur_dns in "${cur_servers[@]}"; do
         [ -z "$cur_dns" ] && continue
+        is_private_dns_ip "$cur_dns" && has_private_dns=1
         [ -z "$cur_primary" ] && cur_primary="$cur_dns"
         if ms=$(measure_dns_ms "$cur_dns"); then
             measured_map["$cur_dns"]="$ms"
@@ -462,9 +493,21 @@ check_and_optimize_dns() {
 
     local best_list=()
     mapfile -t best_list < <(printf '%s' "$ranked_lines" | grep -v '^$' | sort -n -k1,1 | awk '!seen[$2]++')
-    local best1_ms best1 best2_ms="" best2=""
+    local best1_ms best1 best1_label best2_ms="" best2=""
     read -r best1_ms best1 <<< "${best_list[0]}"
-    if [ ${#best_list[@]} -ge 2 ]; then
+    best1_label=$(dns_provider_label "$best1")
+    local idx cand_ms cand_ip cand_label
+    for (( idx=1; idx<${#best_list[@]}; idx++ )); do
+        read -r cand_ms cand_ip <<< "${best_list[$idx]}"
+        cand_label=$(dns_provider_label "$cand_ip")
+        if [ "$cand_label" != "$best1_label" ]; then
+            best2_ms="$cand_ms"
+            best2="$cand_ip"
+            break
+        fi
+    done
+    # 若所有可达候选均为同一厂商，则回退使用次快的候选
+    if [ -z "$best2" ] && [ ${#best_list[@]} -ge 2 ]; then
         read -r best2_ms best2 <<< "${best_list[1]}"
     fi
 
@@ -483,8 +526,11 @@ check_and_optimize_dns() {
     if [ "$need_switch" -eq 1 ]; then
         echo ""
         echo -e "${yellow}[建议] ${reason}${plain}"
-        local target_desc="${best1} (${best1_ms} ms)"
-        [ -n "$best2" ] && target_desc+="，备用: ${best2} (${best2_ms} ms)"
+        if [ "$has_private_dns" -eq 1 ]; then
+            echo -e "${red}[警告] 检测到当前使用云厂商/内网 DNS！切换为公共 DNS（含 systemd-resolved Domains=~.）可能导致内网域名或内网镜像源无法解析，请确认无需内网 DNS 后再切换。${plain}"
+        fi
+        local target_desc="${best1} ($(dns_provider_label "$best1"), ${best1_ms} ms)"
+        [ -n "$best2" ] && target_desc+="，备用: ${best2} ($(dns_provider_label "$best2"), ${best2_ms} ms)"
         read -p "是否将系统 DNS 切换为 ${target_desc}？(y/N): " switch_dns
         if [[ "$switch_dns" =~ ^[Yy]$ ]]; then
             apply_system_dns "$best1" "$best2" || true
@@ -641,7 +687,11 @@ apply_port_firewall() {
         ip6tables -C INPUT -p tcp --dport "$port" -j ACCEPT >/dev/null 2>&1 || \
             ip6tables -I INPUT -p tcp --dport "$port" -j ACCEPT >/dev/null 2>&1 || true
     fi
-    command -v netfilter-persistent >/dev/null 2>&1 && netfilter-persistent save >/dev/null 2>&1 || true
+    if command -v netfilter-persistent >/dev/null 2>&1; then
+        netfilter-persistent save >/dev/null 2>&1 || true
+    elif command -v iptables >/dev/null 2>&1; then
+        echo -e "${yellow}[提示] 未检测到 netfilter-persistent，当前 iptables 放行规则在服务器重启后可能丢失。${plain}"
+    fi
 }
 
 # ==========================================
@@ -1293,6 +1343,8 @@ install_xray() {
     local DEF_SNI=""
     local DEF_NAME="xmgr-links"
     local OLD_SUB_TOKEN=""
+    local OLD_HOST_V4=""
+    local OLD_HOST_V6=""
     if [ -f "$CACHE_FILE" ]; then
         # shellcheck disable=SC1090
         source "$CACHE_FILE"
@@ -1300,6 +1352,8 @@ install_xray() {
         DEF_SNI="${XRAY_SNI:-}"
         DEF_NAME="${XRAY_NAME:-$DEF_NAME}"
         OLD_SUB_TOKEN="${XRAY_SUB_TOKEN:-}"
+        OLD_HOST_V4="${XRAY_HOST_V4:-}"
+        OLD_HOST_V6="${XRAY_HOST_V6:-}"
     fi
 
     # ---- 步骤 1: 全自动配置最优双栈监听与默认连接地址 ----
@@ -1502,9 +1556,20 @@ install_xray() {
         if [ -n "$HOST_V4" ]; then
             echo -e "  IPv4 节点: ${green}${HOST_V4}${plain} (已自动匹配专属 A 记录域名 ✓)"
         else
+            local def_v4_disp="$VPS_IPV4"
+            local def_v4_is_dom=0
+            if [[ "$OLD_HOST_V4" =~ ^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}$ ]]; then
+                def_v4_disp="$OLD_HOST_V4"
+                def_v4_is_dom=1
+            fi
             local custom_v4=""
             while true; do
-                read -p "$(echo -e "  可选 IPv4 专属域名(仅 A 记录) [直接回车回退裸 IP: ${green}${VPS_IPV4}${plain}]: ")" custom_v4
+                if [ "$def_v4_is_dom" -eq 1 ]; then
+                    read -p "$(echo -e "  可选 IPv4 专属域名(仅 A 记录) [直接回车沿用: ${green}${def_v4_disp}${plain}]: ")" custom_v4
+                else
+                    read -p "$(echo -e "  可选 IPv4 专属域名(仅 A 记录) [直接回车回退裸 IP: ${green}${def_v4_disp}${plain}]: ")" custom_v4
+                fi
+                custom_v4=${custom_v4:-$( [ "$def_v4_is_dom" -eq 1 ] && echo "$def_v4_disp" || echo "" )}
                 custom_v4=$(echo "$custom_v4" | xargs | tr '[:upper:]' '[:lower:]')
                 if [ -z "$custom_v4" ]; then
                     HOST_V4="$VPS_IPV4"
@@ -1525,6 +1590,8 @@ install_xray() {
                         HOST_V4="$custom_v4"
                         break
                     fi
+                    def_v4_is_dom=0
+                    def_v4_disp="$VPS_IPV4"
                 fi
             done
         fi
@@ -1532,9 +1599,20 @@ install_xray() {
         if [ -n "$HOST_V6" ]; then
             echo -e "  IPv6 节点: ${green}${HOST_V6}${plain} (已自动匹配专属 AAAA 记录域名 ✓)"
         else
+            local def_v6_disp="$VPS_IPV6"
+            local def_v6_is_dom=0
+            if [[ "$OLD_HOST_V6" =~ ^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}$ ]]; then
+                def_v6_disp="$OLD_HOST_V6"
+                def_v6_is_dom=1
+            fi
             local custom_v6=""
             while true; do
-                read -p "$(echo -e "  可选 IPv6 专属域名(仅 AAAA 记录) [直接回车回退裸 IP: ${green}${VPS_IPV6}${plain}]: ")" custom_v6
+                if [ "$def_v6_is_dom" -eq 1 ]; then
+                    read -p "$(echo -e "  可选 IPv6 专属域名(仅 AAAA 记录) [直接回车沿用: ${green}${def_v6_disp}${plain}]: ")" custom_v6
+                else
+                    read -p "$(echo -e "  可选 IPv6 专属域名(仅 AAAA 记录) [直接回车回退裸 IP: ${green}${def_v6_disp}${plain}]: ")" custom_v6
+                fi
+                custom_v6=${custom_v6:-$( [ "$def_v6_is_dom" -eq 1 ] && echo "$def_v6_disp" || echo "" )}
                 custom_v6=$(echo "$custom_v6" | xargs | tr '[:upper:]' '[:lower:]')
                 if [ -z "$custom_v6" ]; then
                     HOST_V6="$VPS_IPV6"
@@ -1555,6 +1633,8 @@ install_xray() {
                         HOST_V6="$custom_v6"
                         break
                     fi
+                    def_v6_is_dom=0
+                    def_v6_disp="$VPS_IPV6"
                 fi
             done
         fi
@@ -1820,6 +1900,7 @@ show_link() {
         link=$(build_vless_link "$XRAY_UUID" "$XRAY_IP" "$XRAY_PORT" "$XRAY_SNI" "$fp_param" "$flow_param" "$XRAY_PBK" "$XRAY_SID" "$XRAY_NAME")
         echo -e " 节点链接 (完整复制后导入客户端):"
         echo -e "${yellow}${link}${plain}"
+        echo -e "${cyan} 提示: 若当前为旧版缓存且服务器为双栈，重新运行 xmgr install 即可升级为双栈独立链接与订阅。${plain}"
     fi
 
     if [ -n "${XRAY_SUB_URL:-}" ]; then
