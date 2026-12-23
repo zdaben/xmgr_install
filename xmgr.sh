@@ -556,6 +556,178 @@ check_and_optimize_dns() {
             echo -e "  参考: 最快候选为 ${best1} (${best1_ms} ms)，差距不大。"
         fi
     fi
+
+    if [ "$caller" = "standalone" ]; then
+        check_and_optimize_outbound "dns" || true
+    fi
+}
+
+update_xray_outbound_strategy() {
+    local new_strategy="$1"
+    if [ ! -f "$CONFIG_FILE" ]; then
+        echo -e "${yellow}[提示] 未检测到 ${CONFIG_FILE}，跳过更新 Xray 出站策略。${plain}"
+        return 1
+    fi
+    if ! command -v jq >/dev/null 2>&1 || ! command -v xray >/dev/null 2>&1; then
+        echo -e "${yellow}[提示] 缺少 jq 或 xray 命令，无法自动更新出站策略。${plain}"
+        return 1
+    fi
+
+    local ts bak_cfg tmp_cfg
+    ts=$(date +%Y%m%d_%H%M%S)
+    bak_cfg="/var/backups/xray_config_bak_${ts}"
+    tmp_cfg=$(mktemp)
+    mkdir -p /var/backups
+    cp -f "$CONFIG_FILE" "$bak_cfg"
+
+    if ! jq --arg s "$new_strategy" '
+        .outbounds |= map(
+            if (.tag == "direct" or .protocol == "freedom") then
+                if $s == "AsIs" then
+                    (if .streamSettings.sockopt then
+                        .streamSettings.sockopt |= del(.domainStrategy)
+                        | (if (.streamSettings.sockopt | length) == 0 then .streamSettings |= del(.sockopt) else . end)
+                        | (if (.streamSettings | length) == 0 then del(.streamSettings) else . end)
+                    else . end)
+                else
+                    .streamSettings.sockopt.domainStrategy = $s
+                end
+            else . end
+        )
+    ' "$CONFIG_FILE" > "$tmp_cfg"; then
+        rm -f "$tmp_cfg"
+        echo -e "${red}[错误] 生成新 Xray 配置失败，已保持原配置不变。${plain}"
+        return 1
+    fi
+
+    if ! xray run -test -c "$tmp_cfg" >/dev/null 2>&1; then
+        rm -f "$tmp_cfg"
+        echo -e "${red}[错误] 新出站策略配置校验未通过，已保持原配置不变。${plain}"
+        return 1
+    fi
+
+    mv -f "$tmp_cfg" "$CONFIG_FILE"
+    chmod 644 "$CONFIG_FILE"
+
+    if ! systemctl restart xray >/dev/null 2>&1 || ! systemctl is-active --quiet xray 2>/dev/null; then
+        echo -e "${red}[错误] 更新出站策略后 Xray 启动失败，正在自动回滚...${plain}"
+        cp -f "$bak_cfg" "$CONFIG_FILE"
+        chmod 644 "$CONFIG_FILE"
+        systemctl restart xray >/dev/null 2>&1 || true
+        return 1
+    fi
+
+    if [ -f "$CACHE_FILE" ]; then
+        if grep -q '^XRAY_OUT_STRATEGY=' "$CACHE_FILE"; then
+            sed -i -E "s|^XRAY_OUT_STRATEGY=.*|XRAY_OUT_STRATEGY=$(printf '%q' "$new_strategy")|" "$CACHE_FILE"
+        else
+            printf 'XRAY_OUT_STRATEGY=%q\n' "$new_strategy" >> "$CACHE_FILE"
+        fi
+        chmod 600 "$CACHE_FILE"
+    fi
+
+    echo -e "${green}[成功] 已更新 Xray 出站策略为: ${new_strategy}（备份: ${bak_cfg}）${plain}"
+    return 0
+}
+
+check_and_optimize_outbound() {
+    local caller="${1:-install}"
+    local cur_strategy="${2:-AsIs}"
+    OUT_STRATEGY="AsIs"
+
+    local has_v4=0 has_v6=0
+    if [ -n "$VPS_IPV4" ] && [ -n "$VPS_IPV6" ]; then
+        has_v4=1; has_v6=1
+    else
+        ip -4 addr show scope global 2>/dev/null | grep -q "inet " && has_v4=1
+        ip -6 addr show scope global 2>/dev/null | grep -q "inet6" && has_v6=1
+    fi
+
+    if [ "$has_v4" -eq 0 ] || [ "$has_v6" -eq 0 ]; then
+        [ "$caller" = "dns" ] && echo -e "\n${cyan}出站检测: 当前为单栈网络，无需调整 Xray 出站 IP 优先级。${plain}"
+        return 0
+    fi
+
+    if [ "$caller" = "dns" ] && [ -f "$CONFIG_FILE" ] && command -v jq >/dev/null 2>&1; then
+        cur_strategy=$(jq -r '(.outbounds[] | select(.tag=="direct" or .protocol=="freedom") | .streamSettings.sockopt.domainStrategy) // "AsIs"' "$CONFIG_FILE" 2>/dev/null | head -n 1 || echo "AsIs")
+        [ -z "$cur_strategy" ] && cur_strategy="AsIs"
+    fi
+
+    echo ""
+    echo -e "${cyan}正在检测服务端出站到 Google 的 IPv4 / IPv6 延迟...${plain}"
+    if [ "$caller" = "dns" ]; then
+        echo -e "  说明: 出站策略仅影响经 Xray 代理转发的流量，不影响主力机现有网站与系统自身网络。"
+        [ -f "$CONFIG_FILE" ] && echo -e "  当前 Xray 出站策略: ${green}${cur_strategy}${plain}"
+    fi
+
+    local v4_probe="" v6_probe="" v4_tcp="" v4_tot="" v6_tcp="" v6_tot=""
+    if v4_probe=$(probe_outbound_ms -4); then
+        read -r v4_tcp v4_tot <<< "$v4_probe"
+        echo -e "  IPv4 出站 (Google): TCP ${v4_tcp} ms | 总耗时 ${v4_tot} ms"
+    else
+        echo -e "  IPv4 出站 (Google): ${red}超时/不可用${plain}"
+    fi
+    if v6_probe=$(probe_outbound_ms -6); then
+        read -r v6_tcp v6_tot <<< "$v6_probe"
+        echo -e "  IPv6 出站 (Google): TCP ${v6_tcp} ms | 总耗时 ${v6_tot} ms"
+    else
+        echo -e "  IPv6 出站 (Google): ${red}超时/不可用${plain}"
+    fi
+
+    local def_out_opt="1"
+    local rec_strategy="AsIs"
+    if [ "$cur_strategy" = "UseIPv6v4" ]; then
+        def_out_opt="2"; rec_strategy="UseIPv6v4"
+    elif [ "$cur_strategy" = "UseIPv4v6" ]; then
+        def_out_opt="3"; rec_strategy="UseIPv4v6"
+    fi
+
+    if [ -n "$v6_tcp" ] && [ -z "$v4_tcp" ]; then
+        def_out_opt="2"; rec_strategy="UseIPv6v4"
+        echo -e "  ${green}建议: IPv4 不可用，优先使用 IPv6 (UseIPv6v4)${plain}"
+    elif [ -n "$v4_tcp" ] && [ -z "$v6_tcp" ]; then
+        def_out_opt="3"; rec_strategy="UseIPv4v6"
+        echo -e "  ${green}建议: IPv6 不可用，优先使用 IPv4 (UseIPv4v6)${plain}"
+    elif [ -n "$v4_tcp" ] && [ -n "$v6_tcp" ]; then
+        if [ $((v6_tcp + 30)) -le "$v4_tcp" ] || [ $((v6_tot * 2)) -le "$v4_tot" ]; then
+            def_out_opt="2"; rec_strategy="UseIPv6v4"
+            echo -e "  ${green}建议: IPv6 到 Google 明显更快，推荐 UseIPv6v4（仅 IPv4 站点仍自动回退）${plain}"
+        elif [ $((v4_tcp + 30)) -le "$v6_tcp" ] || [ $((v4_tot * 2)) -le "$v6_tot" ]; then
+            def_out_opt="3"; rec_strategy="UseIPv4v6"
+            echo -e "  ${green}建议: IPv4 到 Google 明显更快，推荐 UseIPv4v6${plain}"
+        fi
+    fi
+
+    if [ "$caller" = "dns" ]; then
+        if [ ! -f "$CONFIG_FILE" ]; then
+            echo -e "  ${yellow}[提示] 当前尚未部署 Xray，仅展示出站测速结果。${plain}"
+            return 0
+        fi
+        if [ "$rec_strategy" = "$cur_strategy" ]; then
+            echo -e "${green}[通过] 当前 Xray 出站策略 (${cur_strategy}) 已为推荐状态，无需切换。${plain}"
+            return 0
+        fi
+        read -p "是否将 Xray 出站策略从 ${cur_strategy} 切换为 ${rec_strategy}？(y/N): " switch_out
+        if [[ "$switch_out" =~ ^[Yy]$ ]]; then
+            update_xray_outbound_strategy "$rec_strategy" || true
+        else
+            echo -e "${green}[信息] 已保留当前 Xray 出站策略 (${cur_strategy})。${plain}"
+        fi
+        return 0
+    fi
+
+    echo -e "  [${green}1${plain}] 系统默认 (AsIs)"
+    echo -e "  [${green}2${plain}] 优先 IPv6，自动回退 IPv4 (UseIPv6v4)"
+    echo -e "  [${green}3${plain}] 优先 IPv4，自动回退 IPv6 (UseIPv4v6)"
+    local out_opt
+    read -p "  请选择服务端出站 IP 策略 [默认: ${def_out_opt}]: " out_opt
+    out_opt=${out_opt:-$def_out_opt}
+    case "$out_opt" in
+        2) OUT_STRATEGY="UseIPv6v4" ;;
+        3) OUT_STRATEGY="UseIPv4v6" ;;
+        *) OUT_STRATEGY="AsIs" ;;
+    esac
+    echo -e "  已选出站策略: ${green}${OUT_STRATEGY}${plain}"
 }
 
 # ==========================================
@@ -873,12 +1045,187 @@ EOF
     chmod 644 "${SITE_ROOT}/index.html" "${SITE_ROOT}/robots.txt"
 }
 
+get_caddy_site_hosts() {
+    local file="${1:-$CADDY_FILE}"
+    [ -f "$file" ] || return 0
+    local raw=""
+    if command -v caddy >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+        raw=$(caddy adapt --config "$file" 2>/dev/null \
+            | jq -r '.. | objects | .host? | arrays | .[]' 2>/dev/null || true)
+    fi
+    if [ -z "$raw" ]; then
+        raw=$(awk '
+            /^[[:space:]]*#/ { next }
+            { line=$0; sub(/#.*/, "", line) }
+            line ~ /^[[:space:]]*(https?:\/\/)?([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}([[:space:],{]|$)/ {
+                gsub(/\{.*/, "", line)
+                n=split(line, arr, /[[:space:],]+/)
+                for (i=1; i<=n; i++) {
+                    tok=arr[i]
+                    sub(/^https?:\/\//, "", tok)
+                    sub(/:[0-9]+$/, "", tok)
+                    if (tok ~ /^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}$/) print tolower(tok)
+                }
+            }
+        ' "$file" 2>/dev/null || true)
+    fi
+    [ -n "$raw" ] && printf '%s\n' "$raw" | tr '[:upper:]' '[:lower:]' | awk '!seen[$0]++'
+}
+
+is_caddy_single_xmgr_site() {
+    local file="${1:-$CADDY_FILE}"
+    [ -f "$file" ] || return 1
+    grep -q "# Managed by xmgr" "$file" 2>/dev/null || return 1
+    if grep -qE '^[[:space:]]*(import|reverse_proxy)[[:space:]]' "$file" 2>/dev/null; then
+        return 1
+    fi
+    local hosts=()
+    mapfile -t hosts < <(get_caddy_site_hosts "$file")
+    [ ${#hosts[@]} -le 1 ]
+}
+
+detect_prod_web_stack() {
+    local tags=()
+    if [ -d /opt/1panel ] || [ -d /www/server/panel ]; then
+        tags+=("1Panel/宝塔面板")
+    fi
+    if [ -f /etc/nginx/sites-enabled/n8n ] || [ -f /etc/nginx/sites-available/n8n ]; then
+        tags+=("n8n_install")
+    fi
+    if [ -f /etc/nginx/conf.d/rate_limit.conf ] || [ -f /etc/nginx/conf.d/fastcgi_cache.conf ]; then
+        tags+=("lnmp_install(含 rate_limit/fastcgi_cache)")
+    fi
+    if command -v nginx >/dev/null 2>&1; then
+        local nginx_sites
+        nginx_sites=$(find /etc/nginx/sites-enabled -maxdepth 1 \( -type l -o -type f \) ! -name 'default' 2>/dev/null | wc -l | tr -d '[:space:]')
+        if [ "${nginx_sites:-0}" -ge 2 ]; then
+            tags+=("多站 Nginx(${nginx_sites}个)")
+        elif command -v pm2 >/dev/null 2>&1 && [ "${nginx_sites:-0}" -ge 1 ]; then
+            tags+=("saas_install(PM2+Nginx)")
+        fi
+    fi
+    if [ -f "$CADDY_FILE" ] && ! is_caddy_single_xmgr_site "$CADDY_FILE"; then
+        local ch_count
+        ch_count=$(get_caddy_site_hosts "$CADDY_FILE" | wc -l | tr -d '[:space:]')
+        if [ "${ch_count:-0}" -ge 2 ]; then
+            tags+=("多站 Caddy(${ch_count}个)")
+        elif [ "${ch_count:-0}" -eq 1 ]; then
+            tags+=("自定义 Caddy")
+        fi
+    fi
+    if [ ${#tags[@]} -gt 0 ]; then
+        printf '%s, ' "${tags[@]}" | sed 's/, $//'
+        return 0
+    fi
+    return 1
+}
+
+# 多站点 Caddyfile 安全注入/移除 # >>> xmgr-sub 标记段（绝不改动其他站点块）
+upsert_caddy_sub_block() {
+    local target_domain="$1"
+    local sub_token="${2:-}"
+    local sub_title="${3:-xmgr-links}"
+    [ -f "$CADDY_FILE" ] || return 1
+
+    local title_b64=""
+    if [ -n "$sub_token" ]; then
+        title_b64=$(printf '%s' "$sub_title" | base64 -w0 2>/dev/null || printf '%s' "$sub_title" | base64 | tr -d '\n')
+    fi
+
+    local tmp_caddy
+    tmp_caddy=$(mktemp)
+    if ! awk -v dom="$(echo "$target_domain" | tr '[:upper:]' '[:lower:]')" \
+             -v tok="$sub_token" \
+             -v tb64="$title_b64" \
+             -v sdir="$SUB_DIR" '
+        BEGIN { in_sub=0; inserted=0; depth=0 }
+        /^[[:space:]]*# >>> xmgr-sub begin/ { in_sub=1; next }
+        /^[[:space:]]*# <<< xmgr-sub end/   { in_sub=0; next }
+        in_sub { next }
+        {
+            print $0
+            if (tok != "" && !inserted && depth == 0) {
+                raw=$0
+                sub(/#.*/, "", raw)
+                if (raw !~ /^[[:space:]]*http:\/\// && raw ~ /\{/) {
+                    hdr=raw
+                    sub(/\{.*/, "", hdr)
+                    n=split(hdr, parts, /[[:space:],]+/)
+                    for (i=1; i<=n; i++) {
+                        h=tolower(parts[i])
+                        sub(/^https:\/\//, "", h)
+                        sub(/:[0-9]+$/, "", h)
+                        if (h == dom) {
+                            print "    # >>> xmgr-sub begin"
+                            print "    handle /sub/" tok " {"
+                            print "        header Content-Type \"text/plain; charset=utf-8\""
+                            print "        header Cache-Control \"no-store\""
+                            print "        header profile-title \"base64:" tb64 "\""
+                            print "        header profile-update-interval \"24\""
+                            print "        rewrite * /" tok
+                            print "        root * " sdir
+                            print "        file_server"
+                            print "    }"
+                            print "    # <<< xmgr-sub end"
+                            inserted=1
+                            break
+                        }
+                    }
+                }
+            }
+            # 粗略跟踪顶层大括号深度，避免在站点块内部误匹配
+            clean=$0
+            sub(/#.*/, "", clean)
+            tmp=clean; opens=gsub(/\{/, "{", tmp)
+            tmp=clean; closes=gsub(/\}/, "}", tmp)
+            depth += (opens - closes)
+            if (depth < 0) depth = 0
+        }
+        END {
+            if (tok != "" && !inserted) exit 2
+        }
+    ' "$CADDY_FILE" > "$tmp_caddy"; then
+        rm -f "$tmp_caddy"
+        echo -e "${yellow}[提示] 未在 ${CADDY_FILE} 中定位到站点块 ${target_domain}，已跳过自动注入订阅路由（未修改现有配置）。${plain}"
+        return 1
+    fi
+
+    if command -v caddy >/dev/null 2>&1; then
+        if ! caddy validate --config "$tmp_caddy" --adapter caddyfile >/dev/null 2>&1; then
+            rm -f "$tmp_caddy"
+            echo -e "${red}[错误] 注入订阅路由后的 Caddyfile 校验未通过，已放弃修改以保护现有站点。${plain}"
+            return 1
+        fi
+    fi
+
+    local bak_file="/var/backups/caddyfile_bak_$(date +%Y%m%d_%H%M%S)"
+    mkdir -p /var/backups
+    cp -f "$CADDY_FILE" "$bak_file"
+    cat "$tmp_caddy" > "$CADDY_FILE"
+    rm -f "$tmp_caddy"
+
+    if command -v systemctl >/dev/null 2>&1; then
+        if ! systemctl reload caddy >/dev/null 2>&1 && ! systemctl restart caddy >/dev/null 2>&1; then
+            echo -e "${red}[错误] Caddy 重载失败，正在从备份回滚...${plain}"
+            cp -f "$bak_file" "$CADDY_FILE"
+            systemctl reload caddy >/dev/null 2>&1 || systemctl restart caddy >/dev/null 2>&1 || true
+            return 1
+        fi
+    fi
+    return 0
+}
+
 write_caddyfile() {
     local domain="$1"
     local mode="${2:-standard}"
     local sub_token="${3:-}"
     local bind_ip
     bind_ip=$(get_loopback_ip)
+
+    if [ -f "$CADDY_FILE" ] && ! is_caddy_single_xmgr_site "$CADDY_FILE"; then
+        echo -e "${red}[保护] 检测到 ${CADDY_FILE} 包含多站点或非 xmgr 托管配置，已拒绝整文件覆盖以防现有网站失联！${plain}"
+        return 1
+    fi
 
     if [ -z "$sub_token" ] && [ -f "$SUB_TOKEN_FILE" ]; then
         local saved_tok
@@ -1010,6 +1357,18 @@ setup_caddy_site() {
     echo -e "${green}=================================================${plain}"
     echo -e "提示: 域名需已解析到本机公网 IP（若使用 Cloudflare 请关闭代理小黄云），并确保 80/443 端口已放行。"
     echo ""
+
+    if [ -f "$CADDY_FILE" ] && ! is_caddy_single_xmgr_site "$CADDY_FILE"; then
+        echo -e "${red}[保护] 检测到现有 ${CADDY_FILE} 为多站点或自定义配置（非单站 xmgr 托管）。${plain}"
+        echo -e "${yellow}为防止覆盖现有站点（如反代应用/其他网站），已安全中止修改 Caddyfile。${plain}"
+        if [ -d "$SITE_ROOT" ] && [ -f "${SITE_ROOT}/index.html" ]; then
+            read -p "是否仅从 GitHub 刷新 ${SITE_ROOT}/index.html 静态页面？(y/N): " only_html
+            if [[ "$only_html" =~ ^[Yy]$ ]]; then
+                ensure_static_site_files "1"
+            fi
+        fi
+        return 1
+    fi
 
     if is_port_in_use 80 && ! ss -tlnp 2>/dev/null | grep -E '(:80|\[::\]:80)\s' | grep -q '"caddy"'; then
         echo -e "${red}[错误] 80 端口已被其他程序占用，无法完成自动证书申请。${plain}"
@@ -1274,7 +1633,7 @@ migrate_local_web_to_8443() {
     port443_proc=$(ss -tlnp 2>/dev/null | awk '/(:443|\[::\]:443)\s/ {print $0}')
 
     if echo "$port443_proc" | grep -q '"caddy"'; then
-        if [ -f "$CADDY_FILE" ] && grep -q "# Managed by xmgr" "$CADDY_FILE" 2>/dev/null; then
+        if is_caddy_single_xmgr_site "$CADDY_FILE"; then
             local caddy_bak="/var/backups/caddyfile_bak_$(date +%Y%m%d_%H%M%S)"
             mkdir -p /var/backups
             cp -f "$CADDY_FILE" "$caddy_bak"
@@ -1289,6 +1648,8 @@ migrate_local_web_to_8443() {
             fi
             cp -f "$caddy_bak" "$CADDY_FILE"
             systemctl reload caddy >/dev/null 2>&1 || true
+        else
+            echo -e "${yellow}[保护] 检测到多站点或自定义 Caddyfile，不自动改写 Caddy 配置，将采用并行兼容模式（不影响原有站点）。${plain}"
         fi
         return 1
     fi
@@ -1431,7 +1792,7 @@ install_xray() {
             USE_LOCAL_SITE=1
             SNI="${VALID_LOCAL_DOMAINS[$((sel - 1))]}"
 
-            if [ -f "$CADDY_FILE" ] && grep -q "# Managed by xmgr" "$CADDY_FILE" 2>/dev/null; then
+            if [ -f "$CADDY_FILE" ] && is_caddy_single_xmgr_site "$CADDY_FILE"; then
                 ensure_static_site_files "0"
             fi
 
@@ -1443,7 +1804,7 @@ install_xray() {
             else
                 local port443_proc
                 port443_proc=$(ss -tlnp 2>/dev/null | awk '/(:443|\[::\]:443)\s/ {print $0}')
-                if echo "$port443_proc" | grep -q '"caddy"' && grep -q "# Managed by xmgr" "$CADDY_FILE" 2>/dev/null; then
+                if echo "$port443_proc" | grep -q '"caddy"' && is_caddy_single_xmgr_site "$CADDY_FILE"; then
                     if migrate_local_web_to_8443 "$SNI"; then
                         TAKEOVER_443=1
                         active_local_port="8443"
@@ -1452,11 +1813,31 @@ install_xray() {
                         active_local_port="443"
                         TARGET_ADDR=$(format_host_port "$LOCAL_PROBE_IP" "443")
                     fi
-                else
+                elif echo "$port443_proc" | grep -q '"caddy"' && [ -f "$CADDY_FILE" ]; then
                     echo ""
-                    echo -e "是否允许将现有 Web 服务自动调整至本地 8443，让 Xray 独占最优 443 端口？"
-                    echo -e "（选 N 则完全不改动现有网站配置，Xray 自动使用其他可用端口）"
-                    read -p "是否接管 443 端口？(y/N): " take_443
+                    echo -e "${yellow}[保护] 检测到多站点或自定义 Caddyfile，已自动采用并行兼容模式（保留 Caddy 监听 80/443，Xray 使用自选/随机高位端口）。${plain}"
+                    active_local_port="443"
+                    TARGET_ADDR=$(format_host_port "$LOCAL_PROBE_IP" "443")
+                elif [ -d /opt/1panel ] || [ -d /www/server/panel ]; then
+                    echo ""
+                    echo -e "${yellow}[提示] 检测到 1Panel / 宝塔面板环境，暂不自动修改面板配置，将采用并行兼容模式（不影响原有网站）。${plain}"
+                    active_local_port="443"
+                    TARGET_ADDR=$(format_host_port "$LOCAL_PROBE_IP" "443")
+                else
+                    local prod_stack=""
+                    prod_stack=$(detect_prod_web_stack || true)
+                    echo ""
+                    if [ -n "$prod_stack" ]; then
+                        echo -e "${red}[高风险警告] 检测到生产建站环境: ${prod_stack}${plain}"
+                        echo -e "${red}若强行接管 443，将导致以下后果：${plain}"
+                        echo -e "  - Nginx 获取的所有访客 IP 变为 ${yellow}127.0.0.1${plain}（破坏 lnmp rate_limit / fail2ban，n8n/saas 日志失真）"
+                        echo -e "  - 后续运行 n8n/saas/lnmp 用 certbot --nginx 新增站点将因 443 被占用而失败"
+                        echo -e "  - HTTP/3 (QUIC / UDP 443) 会失效"
+                    else
+                        echo -e "${yellow}[提示] 若接管 443 端口，Nginx 获取的访客真实 IP 将变为 127.0.0.1，且 HTTP/3 会失效。${plain}"
+                    fi
+                    echo -e "（强烈建议选 ${green}N${plain}：完全不改动现有网站配置，Xray 可自定义或使用随机高位端口回落本机 443）"
+                    read -p "是否仍强行接管 443 端口？(y/N): " take_443
                     if [[ "$take_443" =~ ^[Yy]$ ]] && migrate_local_web_to_8443 "$SNI"; then
                         TAKEOVER_443=1
                         active_local_port="8443"
@@ -1712,59 +2093,7 @@ install_xray() {
 
     # ---- 步骤 2c: 服务端出站 IP 优先级（针对 Google IPv4 绕路 / IPv6 更快的场景） ----
     local OUT_STRATEGY="AsIs"
-    if [ "$IS_DUAL_STACK" -eq 1 ]; then
-        echo ""
-        echo -e "${cyan}正在检测服务端出站到 Google 的 IPv4 / IPv6 延迟...${plain}"
-        local v4_probe="" v6_probe="" v4_tcp="" v4_tot="" v6_tcp="" v6_tot=""
-        if v4_probe=$(probe_outbound_ms -4); then
-            read -r v4_tcp v4_tot <<< "$v4_probe"
-            echo -e "  IPv4 出站 (Google): TCP ${v4_tcp} ms | 总耗时 ${v4_tot} ms"
-        else
-            echo -e "  IPv4 出站 (Google): ${red}超时/不可用${plain}"
-        fi
-        if v6_probe=$(probe_outbound_ms -6); then
-            read -r v6_tcp v6_tot <<< "$v6_probe"
-            echo -e "  IPv6 出站 (Google): TCP ${v6_tcp} ms | 总耗时 ${v6_tot} ms"
-        else
-            echo -e "  IPv6 出站 (Google): ${red}超时/不可用${plain}"
-        fi
-
-        local def_out_opt="1"
-        if [ "$OLD_OUT_STRATEGY" = "UseIPv6v4" ]; then
-            def_out_opt="2"
-        elif [ "$OLD_OUT_STRATEGY" = "UseIPv4v6" ]; then
-            def_out_opt="3"
-        fi
-
-        if [ -n "$v6_tcp" ] && [ -z "$v4_tcp" ]; then
-            def_out_opt="2"
-            echo -e "  ${green}建议: IPv4 不可用，优先使用 IPv6 (UseIPv6v4)${plain}"
-        elif [ -n "$v4_tcp" ] && [ -z "$v6_tcp" ]; then
-            def_out_opt="3"
-            echo -e "  ${green}建议: IPv6 不可用，优先使用 IPv4 (UseIPv4v6)${plain}"
-        elif [ -n "$v4_tcp" ] && [ -n "$v6_tcp" ]; then
-            if [ $((v6_tcp + 30)) -le "$v4_tcp" ] || [ $((v6_tot * 2)) -le "$v4_tot" ]; then
-                def_out_opt="2"
-                echo -e "  ${green}建议: IPv6 到 Google 明显更快，推荐选 2 (UseIPv6v4，仅 IPv4 站点仍自动回退)${plain}"
-            elif [ $((v4_tcp + 30)) -le "$v6_tcp" ] || [ $((v4_tot * 2)) -le "$v6_tot" ]; then
-                def_out_opt="3"
-                echo -e "  ${green}建议: IPv4 到 Google 明显更快，推荐选 3 (UseIPv4v6)${plain}"
-            fi
-        fi
-
-        echo -e "  [${green}1${plain}] 系统默认 (AsIs)"
-        echo -e "  [${green}2${plain}] 优先 IPv6，自动回退 IPv4 (UseIPv6v4)"
-        echo -e "  [${green}3${plain}] 优先 IPv4，自动回退 IPv6 (UseIPv4v6)"
-        local out_opt
-        read -p "  请选择服务端出站 IP 策略 [默认: ${def_out_opt}]: " out_opt
-        out_opt=${out_opt:-$def_out_opt}
-        case "$out_opt" in
-            2) OUT_STRATEGY="UseIPv6v4" ;;
-            3) OUT_STRATEGY="UseIPv4v6" ;;
-            *) OUT_STRATEGY="AsIs" ;;
-        esac
-        echo -e "  已选出站策略: ${green}${OUT_STRATEGY}${plain}"
-    fi
+    check_and_optimize_outbound "install" "$OLD_OUT_STRATEGY"
 
     # ---- 步骤 3: 默认检测冲突并随机生成/推荐端口，同时支持用户手动指定 ----
     local DEF_PORT=""
@@ -1909,10 +2238,10 @@ install_xray() {
         configure_xray_caddy_ordering 0
     fi
 
-    # 若本地 Caddy 由 xmgr 托管，生成随机路径 Base64 订阅（包含双栈独立节点）
+    # 若本地 Caddy 存在，生成随机路径 Base64 订阅（单站托管用整文件，多站/自定义用标记段精准注入）
     local SUB_TOKEN=""
     local SUB_URL=""
-    if [ "$USING_LOCAL_CADDY" -eq 1 ] && [ -f "$CADDY_FILE" ] && grep -q "# Managed by xmgr" "$CADDY_FILE" 2>/dev/null; then
+    if [ "$USING_LOCAL_CADDY" -eq 1 ] && [ -f "$CADDY_FILE" ]; then
         if [[ "$OLD_SUB_TOKEN" =~ ^[a-fA-F0-9]{16,64}$ ]]; then
             SUB_TOKEN="$OLD_SUB_TOKEN"
         elif [ -f "$SUB_TOKEN_FILE" ]; then
@@ -1931,17 +2260,26 @@ install_xray() {
         fi
 
         generate_subscription_file "$SUB_TOKEN" "$LINK_NAME" "${sub_links[@]}"
-        local caddy_mode="standard"
-        [ "$TAKEOVER_443" -eq 1 ] && caddy_mode="takeover"
-        local caddy_bak="/var/backups/caddyfile_bak_$(date +%Y%m%d_%H%M%S)"
-        mkdir -p /var/backups
-        cp -f "$CADDY_FILE" "$caddy_bak"
-        write_caddyfile "$SNI" "$caddy_mode" "$SUB_TOKEN"
-        if reload_caddy_safe "$caddy_bak"; then
-            SUB_URL="https://${SNI}/sub/${SUB_TOKEN}"
+        if is_caddy_single_xmgr_site "$CADDY_FILE"; then
+            local caddy_mode="standard"
+            [ "$TAKEOVER_443" -eq 1 ] && caddy_mode="takeover"
+            local caddy_bak="/var/backups/caddyfile_bak_$(date +%Y%m%d_%H%M%S)"
+            mkdir -p /var/backups
+            cp -f "$CADDY_FILE" "$caddy_bak"
+            if write_caddyfile "$SNI" "$caddy_mode" "$SUB_TOKEN" && reload_caddy_safe "$caddy_bak"; then
+                SUB_URL="https://${SNI}/sub/${SUB_TOKEN}"
+            else
+                echo -e "${yellow}[提示] Caddy 订阅路由重载失败，已回滚 Caddyfile，节点直连不受影响。${plain}"
+                SUB_TOKEN=""
+            fi
         else
-            echo -e "${yellow}[提示] Caddy 订阅路由重载失败，已回滚 Caddyfile，节点直连不受影响。${plain}"
-            SUB_TOKEN=""
+            if upsert_caddy_sub_block "$SNI" "$SUB_TOKEN" "$LINK_NAME"; then
+                SUB_URL="https://${SNI}/sub/${SUB_TOKEN}"
+                echo -e "${green}[成功] 已在多站 Caddyfile 的 ${SNI} 块内精准注入订阅路由（其他站点未做任何改动）。${plain}"
+            else
+                echo -e "${yellow}[提示] 多站 Caddyfile 未写入订阅路由，节点直连链接不受影响。${plain}"
+                SUB_TOKEN=""
+            fi
         fi
     fi
 
@@ -2109,22 +2447,27 @@ uninstall_xray() {
         rm -f "$SYSCTL_FILE" "$SCRIPT_PATH"
         sysctl --system >/dev/null 2>&1 || true
 
-        if command -v caddy >/dev/null 2>&1 && grep -q "# Managed by xmgr" "$CADDY_FILE" 2>/dev/null; then
-            read -p "检测到由 xmgr 托管的 Caddy 站点，是否同时停止并清理 Caddy 配置与站点目录？(y/N): " del_caddy
-            if [[ "$del_caddy" =~ ^[Yy]$ ]]; then
-                systemctl stop caddy >/dev/null 2>&1 || true
-                systemctl disable caddy >/dev/null 2>&1 || true
-                rm -f "$CADDY_FILE"
-                rm -rf "$SITE_ROOT"
-            else
-                local kept_dom=""
-                kept_dom=$(grep -oE '^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}' "$CADDY_FILE" 2>/dev/null | head -n 1 || true)
-                if [ -n "$kept_dom" ]; then
-                    local kept_mode="standard"
-                    grep -q "Primary Port Takeover Mode" "$CADDY_FILE" 2>/dev/null && kept_mode="takeover"
-                    write_caddyfile "$kept_dom" "$kept_mode" ""
-                    reload_caddy_safe "" || true
+        if command -v caddy >/dev/null 2>&1 && [ -f "$CADDY_FILE" ]; then
+            if is_caddy_single_xmgr_site "$CADDY_FILE"; then
+                read -p "检测到由 xmgr 托管的单站 Caddy 站点，是否同时停止并清理 Caddy 配置与站点目录？(y/N): " del_caddy
+                if [[ "$del_caddy" =~ ^[Yy]$ ]]; then
+                    systemctl stop caddy >/dev/null 2>&1 || true
+                    systemctl disable caddy >/dev/null 2>&1 || true
+                    rm -f "$CADDY_FILE"
+                    rm -rf "$SITE_ROOT"
+                else
+                    local kept_dom=""
+                    kept_dom=$(get_caddy_site_hosts "$CADDY_FILE" | head -n 1 || true)
+                    if [ -n "$kept_dom" ]; then
+                        local kept_mode="standard"
+                        grep -q "Primary Port Takeover Mode" "$CADDY_FILE" 2>/dev/null && kept_mode="takeover"
+                        write_caddyfile "$kept_dom" "$kept_mode" ""
+                        reload_caddy_safe "" || true
+                    fi
                 fi
+            elif grep -q '# >>> xmgr-sub begin' "$CADDY_FILE" 2>/dev/null; then
+                upsert_caddy_sub_block "" "" "" >/dev/null 2>&1 || true
+                echo -e "${green}[信息] 已从多站 Caddyfile 中移除 xmgr 订阅标记段，其他网站保持不变。${plain}"
             fi
         fi
 
@@ -2146,7 +2489,7 @@ show_help() {
     echo ""
     echo -e "   ${green}install${plain}   - 一键部署或重配节点 (自动检测站点/双栈链接/DNS测速)"
     echo -e "   ${green}site${plain}      - 部署或拉取更新 GitHub 托管的静态站点页面"
-    echo -e "   ${green}dns${plain}       - 检测系统 DNS 解析延迟并推荐切换低延迟 DNS"
+    echo -e "   ${green}dns${plain}       - 检测系统 DNS 与 Xray 出站 IPv4/IPv6 延迟并推荐切换"
     echo -e "   ${green}update${plain}    - 仅升级 Xray-core 内核 (保留现有密钥与链接)"
     echo -e "   ${green}link${plain}      - 查看当前节点参数、双栈链接与订阅地址"
     echo -e "   ${green}restart${plain}   - 重启 Xray 核心服务"
