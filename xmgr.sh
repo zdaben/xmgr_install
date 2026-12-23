@@ -536,7 +536,53 @@ check_and_optimize_dns() {
         fi
     fi
 
-    if [ "$need_switch" -eq 1 ]; then
+    if [ "$caller" = "standalone" ]; then
+        echo ""
+        local def_dns_opt="1"
+        if [ "$need_switch" -eq 1 ]; then
+            echo -e "${yellow}[建议] ${reason}${plain}"
+            def_dns_opt="2"
+        else
+            echo -e "${green}[通过] 当前 DNS (${cur_primary}: ${cur_best_ms} ms) 延迟良好。${plain}"
+        fi
+        if [ "$has_private_dns" -eq 1 ]; then
+            echo -e "${red}[警告] 检测到当前使用云厂商/内网 DNS！切换为公共 DNS（含 systemd-resolved Domains=~.）可能导致内网域名或内网镜像源无法解析，请确认无需内网 DNS 后再切换。${plain}"
+        fi
+        local target_desc="${best1} ($(dns_provider_label "$best1"), ${best1_ms} ms)"
+        [ -n "$best2" ] && target_desc+="，备用: ${best2} ($(dns_provider_label "$best2"), ${best2_ms} ms)"
+        echo -e "  [${green}1${plain}] 保持当前 DNS (${cur_primary:-未配置}${cur_best_ms:+, ${cur_best_ms} ms})"
+        echo -e "  [${green}2${plain}] 切换为最优推荐: ${target_desc}"
+        echo -e "  [${green}3${plain}] 手动输入自定义 DNS（主 + 可选备）"
+        local dns_opt
+        read -p "请选择系统 DNS 操作 [默认: ${def_dns_opt}]: " dns_opt
+        dns_opt=${dns_opt:-$def_dns_opt}
+        case "$dns_opt" in
+            2)
+                apply_system_dns "$best1" "$best2" || true
+                ;;
+            3)
+                local custom_dns1="" custom_dns2=""
+                read -p "  请输入主 DNS IP (直接回车取消): " custom_dns1
+                custom_dns1=$(echo "$custom_dns1" | xargs)
+                if [ -n "$custom_dns1" ]; then
+                    read -p "  请输入备用 DNS IP (可选，直接回车跳过): " custom_dns2
+                    custom_dns2=$(echo "$custom_dns2" | xargs)
+                    if [[ "$custom_dns1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$|^[0-9a-fA-F:]+$ ]] \
+                        && { [ -z "$custom_dns2" ] || [[ "$custom_dns2" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$|^[0-9a-fA-F:]+$ ]]; }; then
+                        apply_system_dns "$custom_dns1" "$custom_dns2" || true
+                    else
+                        echo -e "  ${red}[错误] DNS IP 格式无效，已保留现有配置。${plain}"
+                    fi
+                else
+                    echo -e "${green}[信息] 已保留现有 DNS 配置。${plain}"
+                fi
+                ;;
+            *)
+                echo -e "${green}[信息] 已保留现有 DNS 配置。${plain}"
+                ;;
+        esac
+        check_and_optimize_outbound "dns" || true
+    elif [ "$need_switch" -eq 1 ]; then
         echo ""
         echo -e "${yellow}[建议] ${reason}${plain}"
         if [ "$has_private_dns" -eq 1 ]; then
@@ -552,13 +598,6 @@ check_and_optimize_dns() {
         fi
     else
         echo -e "${green}[通过] 当前 DNS (${cur_primary}: ${cur_best_ms} ms) 延迟良好，无需切换。${plain}"
-        if [ "$caller" = "standalone" ] && [ "$best1" != "$cur_primary" ]; then
-            echo -e "  参考: 最快候选为 ${best1} (${best1_ms} ms)，差距不大。"
-        fi
-    fi
-
-    if [ "$caller" = "standalone" ]; then
-        check_and_optimize_outbound "dns" || true
     fi
 }
 
@@ -698,21 +737,8 @@ check_and_optimize_outbound() {
         fi
     fi
 
-    if [ "$caller" = "dns" ]; then
-        if [ ! -f "$CONFIG_FILE" ]; then
-            echo -e "  ${yellow}[提示] 当前尚未部署 Xray，仅展示出站测速结果。${plain}"
-            return 0
-        fi
-        if [ "$rec_strategy" = "$cur_strategy" ]; then
-            echo -e "${green}[通过] 当前 Xray 出站策略 (${cur_strategy}) 已为推荐状态，无需切换。${plain}"
-            return 0
-        fi
-        read -p "是否将 Xray 出站策略从 ${cur_strategy} 切换为 ${rec_strategy}？(y/N): " switch_out
-        if [[ "$switch_out" =~ ^[Yy]$ ]]; then
-            update_xray_outbound_strategy "$rec_strategy" || true
-        else
-            echo -e "${green}[信息] 已保留当前 Xray 出站策略 (${cur_strategy})。${plain}"
-        fi
+    if [ "$caller" = "dns" ] && [ ! -f "$CONFIG_FILE" ]; then
+        echo -e "  ${yellow}[提示] 当前尚未部署 Xray，仅展示出站测速结果。${plain}"
         return 0
     fi
 
@@ -727,6 +753,15 @@ check_and_optimize_outbound() {
         3) OUT_STRATEGY="UseIPv4v6" ;;
         *) OUT_STRATEGY="AsIs" ;;
     esac
+
+    if [ "$caller" = "dns" ]; then
+        if [ "$OUT_STRATEGY" = "$cur_strategy" ]; then
+            echo -e "${green}[信息] 已保留当前 Xray 出站策略 (${cur_strategy})。${plain}"
+        else
+            update_xray_outbound_strategy "$OUT_STRATEGY" || true
+        fi
+        return 0
+    fi
     echo -e "  已选出站策略: ${green}${OUT_STRATEGY}${plain}"
 }
 
@@ -1985,7 +2020,7 @@ install_xray() {
                 ds_choice=${ds_choice:-1}
             else
                 echo -e "  [${green}1${plain}] 免配解析，直接使用 IPv4=${disp_v4} / IPv6=${disp_v6}（立即可用，默认）"
-                echo -e "  [${green}3${plain}] 手动输入专属 v4 / v6 子域名（仅 A / 仅 AAAA 记录）"
+                echo -e "  [${green}2${plain}] 手动输入专属 v4 / v6 子域名（仅 A / 仅 AAAA 记录）"
                 local ds_choice
                 read -p "  请选择 [默认: 1]: " ds_choice
                 ds_choice=${ds_choice:-1}
@@ -2024,7 +2059,7 @@ install_xray() {
                         break
                     fi
                 done
-            elif [ "$ds_choice" = "3" ]; then
+            elif { [ -n "$rec_v4" ] && [ "$ds_choice" = "3" ]; } || { [ -z "$rec_v4" ] && [ "$ds_choice" = "2" ]; }; then
                 if [ -z "$HOST_V4" ]; then
                     local custom_v4=""
                     while true; do
