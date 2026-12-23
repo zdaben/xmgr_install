@@ -507,7 +507,9 @@ check_and_optimize_dns() {
         echo -e "  当前 DNS: ${red}未检测到有效配置${plain}"
     fi
 
-    local cand cand_label primary_ranked_lines="" primary_v4_lines="" primary_v6_lines="" cf_best_ms="" google_best_ms=""
+    local cand cand_label primary_ranked_lines="" cf_best_ms="" google_best_ms=""
+    local cf_v4_best="" cf_v4_ms="" google_v4_best="" google_v4_ms=""
+    local cf_v6_best="" cf_v6_ms="" google_v6_best="" google_v6_ms=""
     for cand in "${primary_candidates[@]}"; do
         if [ -n "${measured_map[$cand]+x}" ]; then
             ms="${measured_map[$cand]}"
@@ -520,18 +522,35 @@ check_and_optimize_dns() {
         cand_label=$(dns_provider_label "$cand")
         [ "$caller" = "standalone" ] && echo -e "  候选 DNS: ${cand} (${cand_label}) -> ${cyan}${ms} ms${plain}"
         primary_ranked_lines+="${ms} ${cand}"$'\n'
-        if [[ "$cand" == *:* ]]; then
-            primary_v6_lines+="${ms} ${cand}"$'\n'
-        else
-            primary_v4_lines+="${ms} ${cand}"$'\n'
-        fi
         if [ "$cand_label" = "Cloudflare" ]; then
             if [ -z "$cf_best_ms" ] || [ "$ms" -lt "$cf_best_ms" ]; then
                 cf_best_ms="$ms"
             fi
+            if [[ "$cand" == *:* ]]; then
+                if [ -z "$cf_v6_ms" ] || [ "$ms" -lt "$cf_v6_ms" ]; then
+                    cf_v6_ms="$ms"
+                    cf_v6_best="$cand"
+                fi
+            else
+                if [ -z "$cf_v4_ms" ] || [ "$ms" -lt "$cf_v4_ms" ]; then
+                    cf_v4_ms="$ms"
+                    cf_v4_best="$cand"
+                fi
+            fi
         elif [ "$cand_label" = "Google" ]; then
             if [ -z "$google_best_ms" ] || [ "$ms" -lt "$google_best_ms" ]; then
                 google_best_ms="$ms"
+            fi
+            if [[ "$cand" == *:* ]]; then
+                if [ -z "$google_v6_ms" ] || [ "$ms" -lt "$google_v6_ms" ]; then
+                    google_v6_ms="$ms"
+                    google_v6_best="$cand"
+                fi
+            else
+                if [ -z "$google_v4_ms" ] || [ "$ms" -lt "$google_v4_ms" ]; then
+                    google_v4_ms="$ms"
+                    google_v4_best="$cand"
+                fi
             fi
         fi
     done
@@ -541,7 +560,7 @@ check_and_optimize_dns() {
     [ -n "$cf_best_ms" ] && [ "$cf_best_ms" -lt "$slow_threshold_ms" ] && cf_slow=0
     [ -n "$google_best_ms" ] && [ "$google_best_ms" -lt "$slow_threshold_ms" ] && google_slow=0
 
-    local fallback_ranked_lines="" fallback_v4_lines="" fallback_v6_lines=""
+    local fallback_ranked_lines=""
     if [ "$cf_slow" -eq 1 ] && [ "$google_slow" -eq 1 ]; then
         [ "$caller" = "standalone" ] && echo -e "  ${yellow}[兜底] Cloudflare 与 Google 均不可用或延迟 ≥ ${slow_threshold_ms} ms，正在检测 Quad9 无过滤兜底 DNS...${plain}"
         for cand in "${fallback_candidates[@]}"; do
@@ -555,11 +574,6 @@ check_and_optimize_dns() {
             fi
             [ "$caller" = "standalone" ] && echo -e "  兜底 DNS: ${cand} ($(dns_provider_label "$cand")) -> ${cyan}${ms} ms${plain}"
             fallback_ranked_lines+="${ms} ${cand}"$'\n'
-            if [[ "$cand" == *:* ]]; then
-                fallback_v6_lines+="${ms} ${cand}"$'\n'
-            else
-                fallback_v4_lines+="${ms} ${cand}"$'\n'
-            fi
         done
     elif [ "$caller" = "standalone" ]; then
         echo -e "  ${green}[说明] Cloudflare / Google 已有低延迟可用节点（< ${slow_threshold_ms} ms），未启用 Quad9 兜底。${plain}"
@@ -589,46 +603,19 @@ check_and_optimize_dns() {
         fi
     fi
 
-    local pool_v4_lines="$primary_v4_lines"
-    local pool_v6_lines="$primary_v6_lines"
-    if [ "$use_quad9" -eq 1 ]; then
-        pool_v4_lines="${fallback_v4_lines}${primary_v4_lines}"
-        pool_v6_lines="${fallback_v6_lines}${primary_v6_lines}"
-    fi
+    # 策略: Cloudflare 与 Google 最优 v4/v6 线路各取 1 条（触发兜底时纳入 Quad9 无过滤），按延迟升序排列，最多 4 条
+    local rec_pool_lines=""
+    [ "$use_quad9" -eq 1 ] && rec_pool_lines+="$fallback_ranked_lines"
+    [ -n "$cf_v4_best" ] && rec_pool_lines+="${cf_v4_ms} ${cf_v4_best}"$'\n'
+    [ -n "$google_v4_best" ] && rec_pool_lines+="${google_v4_ms} ${google_v4_best}"$'\n'
+    [ -n "$cf_v6_best" ] && rec_pool_lines+="${cf_v6_ms} ${cf_v6_best}"$'\n'
+    [ -n "$google_v6_best" ] && rec_pool_lines+="${google_v6_ms} ${google_v6_best}"$'\n'
 
-    local rec_v4=() rec_v6=() best_v4_ms="" best_v6_ms="" _r_ms _r_ip _line
-    if [ -n "$pool_v4_lines" ]; then
-        while read -r _r_ms _r_ip; do
-            [ -z "$_r_ip" ] && continue
-            [ -z "$best_v4_ms" ] && best_v4_ms="$_r_ms"
-            rec_v4+=("$_r_ip")
-        done < <(printf '%s' "$pool_v4_lines" | grep -v '^$' | sort -s -n -k1,1 | awk '!seen[$2]++' | head -n 2)
-    fi
-    if [ -n "$pool_v6_lines" ]; then
-        while read -r _r_ms _r_ip; do
-            [ -z "$_r_ip" ] && continue
-            [ -z "$best_v6_ms" ] && best_v6_ms="$_r_ms"
-            rec_v6+=("$_r_ip")
-        done < <(printf '%s' "$pool_v6_lines" | grep -v '^$' | sort -s -n -k1,1 | awk '!seen[$2]++' | head -n 2)
-    fi
-
-    # 按整体延迟最优的协议栈排在前面（双栈各取最快 2 条）
-    local rec_servers=()
-    local stack_order="v4_first"
-    if [ ${#rec_v4[@]} -gt 0 ] && [ ${#rec_v6[@]} -gt 0 ]; then
-        if [ "$best_v6_ms" -lt "$best_v4_ms" ]; then
-            rec_servers=("${rec_v6[@]}" "${rec_v4[@]}")
-            stack_order="v6_first"
-        else
-            rec_servers=("${rec_v4[@]}" "${rec_v6[@]}")
-            stack_order="v4_first"
-        fi
-    elif [ ${#rec_v4[@]} -gt 0 ]; then
-        rec_servers=("${rec_v4[@]}")
-    else
-        rec_servers=("${rec_v6[@]}")
-        stack_order="v6_first"
-    fi
+    local rec_servers=() _r_ms _r_ip
+    while read -r _r_ms _r_ip; do
+        [ -z "$_r_ip" ] && continue
+        rec_servers+=("$_r_ip")
+    done < <(printf '%s' "$rec_pool_lines" | grep -v '^$' | sort -s -n -k1,1 | awk '!seen[$2]++' | head -n 4)
 
     local best1="${rec_servers[0]}"
     local best1_ms="${measured_map[$best1]}"
@@ -656,7 +643,7 @@ check_and_optimize_dns() {
         fi
     fi
 
-    local target_desc="" target_v4_desc="" target_v6_desc="" _ip _item
+    local target_desc="" _ip _item _fam
     for _ip in "${rec_servers[@]}"; do
         _item="${_ip} ($(dns_provider_label "$_ip"), ${measured_map[$_ip]} ms)"
         if [ -z "$target_desc" ]; then
@@ -664,14 +651,6 @@ check_and_optimize_dns() {
         else
             target_desc+=" / ${_item}"
         fi
-    done
-    for _ip in "${rec_v4[@]}"; do
-        _item="${_ip} ($(dns_provider_label "$_ip"), ${measured_map[$_ip]} ms)"
-        [ -z "$target_v4_desc" ] && target_v4_desc="$_item" || target_v4_desc+=" | ${_item}"
-    done
-    for _ip in "${rec_v6[@]}"; do
-        _item="${_ip} ($(dns_provider_label "$_ip"), ${measured_map[$_ip]} ms)"
-        [ -z "$target_v6_desc" ] && target_v6_desc="$_item" || target_v6_desc+=" | ${_item}"
     done
 
     if [ "$caller" = "standalone" ]; then
@@ -716,14 +695,13 @@ check_and_optimize_dns() {
                 echo -e "${red}[警告] 检测到当前使用云厂商/内网 DNS！切换为公共 DNS（含 systemd-resolved Domains=~.）可能导致内网域名或内网镜像源无法解析，请确认无需内网 DNS 后再切换。${plain}"
             fi
             echo -e "  [${green}1${plain}] 保持当前 DNS (${cur_desc})"
-            echo -e "  [${green}2${plain}] 切换为最优推荐:"
-            if [ "$stack_order" = "v6_first" ]; then
-                [ -n "$target_v6_desc" ] && echo -e "      IPv6 优先: ${cyan}${target_v6_desc}${plain}"
-                [ -n "$target_v4_desc" ] && echo -e "      IPv4 备选: ${cyan}${target_v4_desc}${plain}"
-            else
-                [ -n "$target_v4_desc" ] && echo -e "      IPv4 优先: ${cyan}${target_v4_desc}${plain}"
-                [ -n "$target_v6_desc" ] && echo -e "      IPv6 备选: ${cyan}${target_v6_desc}${plain}"
-            fi
+            echo -e "  [${green}2${plain}] 切换为最优推荐（按延迟升序，Cloudflare/Google 最优 v4/v6 各 1）:"
+            local _ord=1
+            for _ip in "${rec_servers[@]}"; do
+                [[ "$_ip" == *:* ]] && _fam="IPv6" || _fam="IPv4"
+                echo -e "      ${_ord}. ${cyan}${_ip}${plain} ($(dns_provider_label "$_ip") ${_fam}, ${measured_map[$_ip]} ms)"
+                _ord=$((_ord + 1))
+            done
             echo -e "  [${green}3${plain}] 恢复默认 Google DNS (${google_desc})"
             read -p "请选择系统 DNS 操作 [默认: 2]: " dns_opt
             dns_opt=${dns_opt:-2}
