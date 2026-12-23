@@ -19,6 +19,10 @@ SCRIPT_PATH="/usr/local/bin/xmgr"
 SYSCTL_FILE="/etc/sysctl.d/99-xray-bbr.conf"
 CADDY_FILE="/etc/caddy/Caddyfile"
 SITE_ROOT="/var/www/site"
+SUB_DIR="/var/www/xmgr-sub"
+SUB_TOKEN_FILE="${SUB_DIR}/.token"
+XRAY_CADDY_DROPIN="/etc/systemd/system/xray.service.d/10-caddy-order.conf"
+RESOLVED_DROPIN="/etc/systemd/resolved.conf.d/99-xmgr-dns.conf"
 XRAY_INSTALL_URL="https://github.com/XTLS/Xray-install/raw/main/install-release.sh"
 SITE_HTML_URL="https://raw.githubusercontent.com/zdaben/xmgr_install/main/index.html"
 
@@ -30,6 +34,8 @@ LOCAL_PROBE_IP="127.0.0.1"
 ALREADY_MIGRATED=0
 VPS_IPV4=""
 VPS_IPV6=""
+DOM_IP4=""
+DOM_IP6=""
 LAST_CHECK_MSG=""
 SETUP_CADDY_DOMAIN=""
 SETUP_CADDY_TARGET=""
@@ -74,8 +80,8 @@ detect_pkg_mgr() {
 
 install_deps() {
     detect_pkg_mgr
-    local pkgs_apt="curl wget tar unzip openssl iproute2 jq gnupg ca-certificates"
-    local pkgs_rpm="curl wget tar unzip openssl iproute jq ca-certificates"
+    local pkgs_apt="curl wget tar unzip openssl iproute2 jq gnupg ca-certificates dnsutils"
+    local pkgs_rpm="curl wget tar unzip openssl iproute jq ca-certificates bind-utils"
     local log_tmp
     log_tmp=$(mktemp)
 
@@ -213,6 +219,284 @@ random_high_port() {
         fi
     done
     echo "24680"
+}
+
+resolve_domain_ips() {
+    local domain="$1"
+    DOM_IP4=$(getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1; exit}')
+    DOM_IP6=$(getent ahostsv6 "$domain" 2>/dev/null | awk '{print $1; exit}')
+}
+
+is_domain_v4_only_for_vps() {
+    local domain="$1"
+    [ -z "$domain" ] || [ -z "$VPS_IPV4" ] && return 1
+    resolve_domain_ips "$domain"
+    [ "$DOM_IP4" = "$VPS_IPV4" ] && [ -z "$DOM_IP6" ]
+}
+
+is_domain_v6_only_for_vps() {
+    local domain="$1"
+    [ -z "$domain" ] || [ -z "$VPS_IPV6" ] && return 1
+    resolve_domain_ips "$domain"
+    [ "$DOM_IP6" = "$VPS_IPV6" ] && [ -z "$DOM_IP4" ]
+}
+
+# ==========================================
+# 服务器 DNS 测速与低延迟优化模块
+# ==========================================
+
+is_systemd_resolved_stub() {
+    command -v systemctl >/dev/null 2>&1 \
+        && systemctl is-active --quiet systemd-resolved 2>/dev/null \
+        && readlink -f /etc/resolv.conf 2>/dev/null | grep -q '/run/systemd/resolve/.*stub-resolv\.conf'
+}
+
+get_current_dns_servers() {
+    local servers=""
+    if is_systemd_resolved_stub; then
+        if command -v resolvectl >/dev/null 2>&1; then
+            servers=$(resolvectl dns 2>/dev/null \
+                | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}|[0-9a-fA-F:]+:[0-9a-fA-F:]*' \
+                | grep -vE '^(127\.0\.0\.5[34]|::1|fe80:)' \
+                | awk '!seen[$0]++' || true)
+        fi
+        if [ -z "$servers" ] && [ -f /run/systemd/resolve/resolv.conf ]; then
+            servers=$(awk '/^[[:space:]]*nameserver[[:space:]]+/ {print $2}' /run/systemd/resolve/resolv.conf 2>/dev/null \
+                | grep -vE '^(127\.0\.0\.5[34]|::1|fe80:)' \
+                | awk '!seen[$0]++' || true)
+        fi
+    fi
+
+    if [ -z "$servers" ] && [ -f /etc/resolv.conf ]; then
+        servers=$(awk '/^[[:space:]]*nameserver[[:space:]]+/ {print $2}' /etc/resolv.conf 2>/dev/null \
+            | awk '!seen[$0]++' || true)
+    fi
+
+    [ -n "$servers" ] && printf '%s\n' "$servers"
+}
+
+dns_provider_label() {
+    case "$1" in
+        1.1.1.1|1.0.0.1|2606:4700:4700::1111) echo "Cloudflare" ;;
+        8.8.8.8|8.8.4.4|2001:4860:4860::8888) echo "Google" ;;
+        9.9.9.9|2620:fe::fe)                  echo "Quad9" ;;
+        *)                                    echo "当前系统" ;;
+    esac
+}
+
+measure_dns_ms() {
+    local dns_ip="$1"
+    local sum=0 count=0 i out ms
+
+    for i in 1 2; do
+        out=$(dig +time=1 +tries=1 +noall +stats +answer @"$dns_ip" "www.cloudflare.com" A 2>/dev/null || true)
+        if echo "$out" | grep -qE '[[:space:]]IN[[:space:]]+A[[:space:]]+'; then
+            ms=$(echo "$out" | awk '/Query time:/ {print $4; exit}')
+            if [[ "$ms" =~ ^[0-9]+$ ]]; then
+                sum=$((sum + ms))
+                count=$((count + 1))
+            fi
+        fi
+    done
+
+    if [ "$count" -eq 0 ]; then
+        return 1
+    fi
+    echo $((sum / count))
+    return 0
+}
+
+apply_system_dns() {
+    local dns1="$1"
+    local dns2="${2:-}"
+    local ts
+    ts=$(date +%Y%m%d_%H%M%S)
+    mkdir -p /var/backups
+
+    local test_type="A"
+    if ! ip -4 addr show scope global 2>/dev/null | grep -q "inet " && ip -6 addr show scope global 2>/dev/null | grep -q "inet6"; then
+        test_type="AAAA"
+    fi
+
+    if is_systemd_resolved_stub; then
+        local bak_dropin=""
+        local had_dropin=0
+        if [ -f "$RESOLVED_DROPIN" ]; then
+            bak_dropin="/var/backups/xmgr_resolved_bak_${ts}"
+            cp -f "$RESOLVED_DROPIN" "$bak_dropin"
+            had_dropin=1
+        fi
+        mkdir -p "$(dirname "$RESOLVED_DROPIN")"
+        cat > "$RESOLVED_DROPIN" <<EOF
+[Resolve]
+DNS=${dns1}${dns2:+ ${dns2}}
+FallbackDNS=1.1.1.1 8.8.8.8
+EOF
+        systemctl restart systemd-resolved >/dev/null 2>&1 || true
+        sleep 1
+
+        if dig +time=2 +tries=1 +short example.com "$test_type" 2>/dev/null | grep -qE '^[0-9a-fA-F.:]+$'; then
+            echo -e "${green}[成功] 已通过 systemd-resolved drop-in 切换 DNS 为: ${dns1}${dns2:+ , ${dns2}}${plain}"
+            [ "$had_dropin" -eq 1 ] && echo -e "备份路径: ${cyan}${bak_dropin}${plain}"
+            echo -e "配置文件: ${cyan}${RESOLVED_DROPIN}${plain}"
+            return 0
+        fi
+
+        echo -e "${red}[错误] 新 DNS 解析校验失败，正在自动回滚...${plain}"
+        if [ "$had_dropin" -eq 1 ]; then
+            cp -f "$bak_dropin" "$RESOLVED_DROPIN"
+        else
+            rm -f "$RESOLVED_DROPIN"
+        fi
+        systemctl restart systemd-resolved >/dev/null 2>&1 || true
+        return 1
+    fi
+
+    if command -v lsattr >/dev/null 2>&1 && [ -f /etc/resolv.conf ] && [ ! -L /etc/resolv.conf ]; then
+        if lsattr /etc/resolv.conf 2>/dev/null | awk '{print $1}' | grep -q 'i'; then
+            echo -e "${yellow}[提示] /etc/resolv.conf 已被锁定 (immutable)，跳过自动修改。${plain}"
+            return 1
+        fi
+    fi
+
+    local bak_resolv="/var/backups/resolv.conf.bak_${ts}"
+    if [ -e /etc/resolv.conf ]; then
+        cp -fL /etc/resolv.conf "$bak_resolv" 2>/dev/null || true
+    fi
+
+    local tmp_resolv
+    tmp_resolv=$(mktemp)
+    if [ -f /etc/resolv.conf ]; then
+        grep -E '^[[:space:]]*(search|domain|options)[[:space:]]+' /etc/resolv.conf > "$tmp_resolv" 2>/dev/null || true
+    fi
+    echo "nameserver ${dns1}" >> "$tmp_resolv"
+    [ -n "$dns2" ] && echo "nameserver ${dns2}" >> "$tmp_resolv"
+
+    if ! cat "$tmp_resolv" > /etc/resolv.conf 2>/dev/null; then
+        rm -f "$tmp_resolv"
+        echo -e "${red}[错误] 写入 /etc/resolv.conf 失败，请检查文件权限。${plain}"
+        return 1
+    fi
+    rm -f "$tmp_resolv"
+
+    if dig +time=2 +tries=1 +short example.com "$test_type" 2>/dev/null | grep -qE '^[0-9a-fA-F.:]+$'; then
+        echo -e "${green}[成功] 已切换系统 DNS 为: ${dns1}${dns2:+ , ${dns2}}${plain}"
+        echo -e "备份路径: ${cyan}${bak_resolv}${plain}"
+        echo -e "${yellow}[提示] 如服务器重启后被 DHCP / cloud-init 覆盖，可自行调整 cloud-init/netplan 或手动执行 chattr +i /etc/resolv.conf。${plain}"
+        return 0
+    fi
+
+    echo -e "${red}[错误] 新 DNS 解析校验失败，正在自动回滚...${plain}"
+    [ -f "$bak_resolv" ] && cat "$bak_resolv" > /etc/resolv.conf 2>/dev/null || true
+    return 1
+}
+
+check_and_optimize_dns() {
+    local caller="${1:-standalone}"
+    if ! command -v dig >/dev/null 2>&1; then
+        if [ "$caller" = "standalone" ]; then
+            install_deps
+        else
+            echo -e "${yellow}[提示] 未检测到 dig 命令，跳过 DNS 延迟检测。${plain}"
+            return 0
+        fi
+    fi
+
+    local has_v4=0 has_v6=0
+    ip -4 addr show scope global 2>/dev/null | grep -q "inet " && has_v4=1
+    ip -6 addr show scope global 2>/dev/null | grep -q "inet6" && has_v6=1
+    [ "$has_v4" -eq 0 ] && [ "$has_v6" -eq 0 ] && has_v4=1
+
+    local cur_servers=()
+    mapfile -t cur_servers < <(get_current_dns_servers)
+
+    local candidates=()
+    if [ "$has_v4" -eq 1 ]; then
+        candidates+=("1.1.1.1" "1.0.0.1" "8.8.8.8" "8.8.4.4" "9.9.9.9")
+    fi
+    if [ "$has_v6" -eq 1 ]; then
+        candidates+=("2606:4700:4700::1111" "2001:4860:4860::8888" "2620:fe::fe")
+    fi
+
+    [ "$caller" = "standalone" ] && echo ""
+    echo -e "${cyan}正在检测当前系统 DNS 与主流公共 DNS 的实际解析延迟...${plain}"
+
+    local cur_primary="" cur_best_ms="" cur_dns ms
+    declare -A measured_map=()
+    for cur_dns in "${cur_servers[@]}"; do
+        [ -z "$cur_dns" ] && continue
+        [ -z "$cur_primary" ] && cur_primary="$cur_dns"
+        if ms=$(measure_dns_ms "$cur_dns"); then
+            measured_map["$cur_dns"]="$ms"
+            echo -e "  当前 DNS: ${cur_dns} ($(dns_provider_label "$cur_dns")) -> ${green}${ms} ms${plain}"
+            if [ -z "$cur_best_ms" ] || [ "$ms" -lt "$cur_best_ms" ]; then
+                cur_best_ms="$ms"
+                cur_primary="$cur_dns"
+            fi
+        else
+            echo -e "  当前 DNS: ${cur_dns} ($(dns_provider_label "$cur_dns")) -> ${red}超时/不可用${plain}"
+        fi
+    done
+    if [ ${#cur_servers[@]} -eq 0 ]; then
+        echo -e "  当前 DNS: ${red}未检测到有效配置${plain}"
+    fi
+
+    local cand ranked_lines=""
+    for cand in "${candidates[@]}"; do
+        if [ -n "${measured_map[$cand]+x}" ]; then
+            ms="${measured_map[$cand]}"
+        elif ms=$(measure_dns_ms "$cand"); then
+            measured_map["$cand"]="$ms"
+        else
+            [ "$caller" = "standalone" ] && echo -e "  候选 DNS: ${cand} ($(dns_provider_label "$cand")) -> ${red}超时/不可用${plain}"
+            continue
+        fi
+        [ "$caller" = "standalone" ] && echo -e "  候选 DNS: ${cand} ($(dns_provider_label "$cand")) -> ${cyan}${ms} ms${plain}"
+        ranked_lines+="${ms} ${cand}"$'\n'
+    done
+
+    if [ -z "$ranked_lines" ]; then
+        echo -e "${yellow}[提示] 所有候选公共 DNS 均不可达，保持现有 DNS 配置不变。${plain}"
+        return 0
+    fi
+
+    local best_list=()
+    mapfile -t best_list < <(printf '%s' "$ranked_lines" | grep -v '^$' | sort -n -k1,1 | awk '!seen[$2]++')
+    local best1_ms best1 best2_ms="" best2=""
+    read -r best1_ms best1 <<< "${best_list[0]}"
+    if [ ${#best_list[@]} -ge 2 ]; then
+        read -r best2_ms best2 <<< "${best_list[1]}"
+    fi
+
+    local need_switch=0 reason=""
+    if [ -z "$cur_best_ms" ]; then
+        need_switch=1
+        reason="当前系统 DNS 不可用或解析超时，建议切换至 ${best1} (${best1_ms} ms)"
+    elif [ "$best1" != "$cur_primary" ]; then
+        if { [ "$cur_best_ms" -ge 30 ] && [ $((cur_best_ms - best1_ms)) -ge 15 ]; } \
+            || { [ $((best1_ms * 2)) -le "$cur_best_ms" ] && [ $((cur_best_ms - best1_ms)) -ge 10 ]; }; then
+            need_switch=1
+            reason="当前 DNS (${cur_primary}: ${cur_best_ms} ms) 延迟偏高，检测到更低延迟 DNS ${best1} (${best1_ms} ms)"
+        fi
+    fi
+
+    if [ "$need_switch" -eq 1 ]; then
+        echo ""
+        echo -e "${yellow}[建议] ${reason}${plain}"
+        local target_desc="${best1} (${best1_ms} ms)"
+        [ -n "$best2" ] && target_desc+="，备用: ${best2} (${best2_ms} ms)"
+        read -p "是否将系统 DNS 切换为 ${target_desc}？(y/N): " switch_dns
+        if [[ "$switch_dns" =~ ^[Yy]$ ]]; then
+            apply_system_dns "$best1" "$best2" || true
+        else
+            echo -e "${green}[信息] 已保留现有 DNS 配置。${plain}"
+        fi
+    else
+        echo -e "${green}[通过] 当前 DNS (${cur_primary}: ${cur_best_ms} ms) 延迟良好，无需切换。${plain}"
+        if [ "$caller" = "standalone" ] && [ "$best1" != "$cur_primary" ]; then
+            echo -e "  参考: 最快候选为 ${best1} (${best1_ms} ms)，差距不大。"
+        fi
+    fi
 }
 
 # ==========================================
@@ -364,8 +648,71 @@ apply_port_firewall() {
 # 自动建站模块（Caddy + GitHub 网页拉取 + 自动 HTTPS）
 # ==========================================
 
+ensure_caddy_enabled() {
+    if ! command -v systemctl >/dev/null 2>&1; then
+        echo -e "${yellow}[警告] 当前系统未检测到 systemctl，无法自动配置 Caddy 开机自启。${plain}"
+        return 1
+    fi
+
+    if ! systemctl cat caddy >/dev/null 2>&1 && ! systemctl list-unit-files caddy.service 2>/dev/null | grep -q '^caddy\.service'; then
+        echo -e "${red}[警告] 未检测到 caddy.service 系统服务单元，预装的 Caddy 可能无法开机自启，请检查安装方式。${plain}"
+        return 1
+    fi
+
+    local state
+    state=$(systemctl is-enabled caddy 2>/dev/null || true)
+    if [[ "$state" == "masked" || "$state" == "masked-runtime" ]]; then
+        echo -e "状态: ${yellow}检测到 Caddy 服务被屏蔽 (${state})，正在解除屏蔽...${plain}"
+        if ! systemctl unmask caddy >/dev/null 2>&1; then
+            echo -e "${red}[警告] 解除 Caddy 屏蔽失败，请手动执行: systemctl unmask caddy && systemctl enable caddy${plain}"
+            return 1
+        fi
+        state=$(systemctl is-enabled caddy 2>/dev/null || true)
+    fi
+
+    if [ "$state" != "enabled" ]; then
+        echo -e "状态: ${yellow}正在为 Caddy 开启开机自启...${plain}"
+        if ! systemctl enable caddy >/dev/null 2>&1; then
+            echo -e "${red}[警告] Caddy 开机自启设置失败，请手动执行: systemctl enable caddy${plain}"
+            return 1
+        fi
+    fi
+
+    state=$(systemctl is-enabled caddy 2>/dev/null || true)
+    if [ "$state" = "enabled" ]; then
+        return 0
+    fi
+
+    echo -e "${red}[警告] Caddy 开机自启校验未通过 (当前状态: ${state:-unknown})，服务器重启后可能导致 Reality 断连！${plain}"
+    return 1
+}
+
+configure_xray_caddy_ordering() {
+    local enable="${1:-0}"
+    command -v systemctl >/dev/null 2>&1 || return 0
+
+    if [ "$enable" = "1" ]; then
+        mkdir -p "$(dirname "$XRAY_CADDY_DROPIN")"
+        cat > "$XRAY_CADDY_DROPIN" <<'EOF'
+[Unit]
+Wants=caddy.service
+After=network-online.target caddy.service
+EOF
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    else
+        if [ -f "$XRAY_CADDY_DROPIN" ]; then
+            rm -f "$XRAY_CADDY_DROPIN"
+            rmdir "$(dirname "$XRAY_CADDY_DROPIN")" >/dev/null 2>&1 || true
+            systemctl daemon-reload >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
 install_caddy_pkg() {
-    command -v caddy >/dev/null 2>&1 && return 0
+    if command -v caddy >/dev/null 2>&1; then
+        ensure_caddy_enabled || echo -e "${yellow}[警告] 已检测到预装 Caddy，但开机自启未能自动确认，请留意后续检查。${plain}"
+        return 0
+    fi
 
     local log_tmp key_tmp list_tmp
     log_tmp=$(mktemp)
@@ -409,7 +756,7 @@ install_caddy_pkg() {
     fi
 
     rm -f "$log_tmp" "$key_tmp" "$list_tmp"
-    systemctl enable caddy >/dev/null 2>&1 || true
+    ensure_caddy_enabled || echo -e "${yellow}[警告] Caddy 已安装，但开机自启校验未通过，请检查 systemctl status caddy。${plain}"
     return 0
 }
 
@@ -466,13 +813,51 @@ EOF
 write_caddyfile() {
     local domain="$1"
     local mode="${2:-standard}"
+    local sub_token="${3:-}"
     local bind_ip
     bind_ip=$(get_loopback_ip)
+
+    if [ -z "$sub_token" ] && [ -f "$SUB_TOKEN_FILE" ]; then
+        local saved_tok
+        saved_tok=$(tr -d '[:space:]' < "$SUB_TOKEN_FILE" 2>/dev/null || true)
+        if [[ "$saved_tok" =~ ^[a-fA-F0-9]{16,64}$ ]] && [ -f "${SUB_DIR}/${saved_tok}" ]; then
+            sub_token="$saved_tok"
+        fi
+    fi
+
+    local sub_title="xmgr-links"
+    if [ -f "${SUB_DIR}/.title" ]; then
+        sub_title=$(cat "${SUB_DIR}/.title" 2>/dev/null || echo "xmgr-links")
+    fi
+    local title_b64
+    title_b64=$(printf '%s' "$sub_title" | base64 -w0 2>/dev/null || printf '%s' "$sub_title" | base64 | tr -d '\n')
 
     mkdir -p /etc/caddy
     if [ -f "$CADDY_FILE" ] && ! grep -q "# Managed by xmgr" "$CADDY_FILE" 2>/dev/null; then
         mkdir -p /var/backups
         cp -f "$CADDY_FILE" "/var/backups/caddyfile_bak_$(date +%Y%m%d_%H%M%S)"
+    fi
+
+    local sub_block=""
+    if [ -n "$sub_token" ]; then
+        sub_block="    handle /sub/${sub_token} {
+        header Content-Type \"text/plain; charset=utf-8\"
+        header Cache-Control \"no-store\"
+        header profile-title \"base64:${title_b64}\"
+        header profile-update-interval \"24\"
+        rewrite * /${sub_token}
+        root * ${SUB_DIR}
+        file_server
+    }
+    handle {
+        root * ${SITE_ROOT}
+        encode zstd gzip
+        file_server
+    }"
+    else
+        sub_block="    root * ${SITE_ROOT}
+    encode zstd gzip
+    file_server"
     fi
 
     if [ "$mode" = "takeover" ]; then
@@ -488,9 +873,7 @@ write_caddyfile() {
 
 ${domain} {
     bind ${bind_ip}
-    root * ${SITE_ROOT}
-    encode zstd gzip
-    file_server
+${sub_block}
 }
 
 http://${domain} {
@@ -501,12 +884,50 @@ EOF
         cat > "$CADDY_FILE" <<EOF
 # Managed by xmgr (Standard Mode)
 ${domain} {
-    root * ${SITE_ROOT}
-    encode zstd gzip
-    file_server
+${sub_block}
 }
 EOF
     fi
+}
+
+build_vless_link() {
+    local uuid="$1" host="$2" port="$3" sni="$4" fp="$5" flow="$6" pbk="$7" sid="$8" name="$9"
+    local uri_host="$host"
+    [[ "$uri_host" == *:* ]] && uri_host="[${uri_host}]"
+    echo "vless://${uuid}@${uri_host}:${port}?encryption=none&flow=$(urlencode "$flow")&security=reality&sni=$(urlencode "$sni")&fp=$(urlencode "$fp")&pbk=$(urlencode "$pbk")&sid=$(urlencode "$sid")&type=tcp&headerType=none#$(urlencode "$name")"
+}
+
+generate_subscription_file() {
+    local token="$1"
+    local title="$2"
+    shift 2
+    local links=("$@")
+
+    mkdir -p "$SUB_DIR"
+    chmod 755 "$SUB_DIR"
+
+    printf '%s\n' "${links[@]}" | base64 -w0 > "${SUB_DIR}/${token}"
+    chmod 644 "${SUB_DIR}/${token}"
+    printf '%s' "$token" > "$SUB_TOKEN_FILE"
+    chmod 600 "$SUB_TOKEN_FILE"
+    printf '%s' "$title" > "${SUB_DIR}/.title"
+    chmod 644 "${SUB_DIR}/.title"
+
+    find "$SUB_DIR" -maxdepth 1 -type f ! -name '.token' ! -name '.title' ! -name "$token" -delete 2>/dev/null || true
+}
+
+reload_caddy_safe() {
+    local bak_file="${1:-}"
+    if caddy validate --config "$CADDY_FILE" >/dev/null 2>&1; then
+        if systemctl reload caddy >/dev/null 2>&1 || systemctl restart caddy >/dev/null 2>&1; then
+            return 0
+        fi
+    fi
+    if [ -n "$bak_file" ] && [ -f "$bak_file" ]; then
+        cp -f "$bak_file" "$CADDY_FILE"
+        systemctl reload caddy >/dev/null 2>&1 || systemctl restart caddy >/dev/null 2>&1 || true
+    fi
+    return 1
 }
 
 setup_caddy_site() {
@@ -608,6 +1029,7 @@ setup_caddy_site() {
     fi
 
     echo -e "状态: ${yellow}正在启动站点并验证 HTTPS 证书（最多等待 45 秒）...${plain}"
+    ensure_caddy_enabled || echo -e "${yellow}[警告] 请在部署完成后确认 Caddy 已启用开机自启。${plain}"
     systemctl restart caddy
     if ! systemctl is-active --quiet caddy; then
         echo -e "${red}[错误] Caddy 启动失败，最近日志如下：${plain}"
@@ -795,6 +1217,7 @@ migrate_local_web_to_8443() {
             cp -f "$CADDY_FILE" "$caddy_bak"
             write_caddyfile "$selected_domain" "takeover"
             if caddy validate --config "$CADDY_FILE" >/dev/null 2>&1 && systemctl reload caddy >/dev/null 2>&1; then
+                ensure_caddy_enabled || true
                 sleep 1
                 if ! is_port_in_use 443; then
                     echo -e "${green}[成功] Caddy 已自动迁移至本地 8443，443 端口已释放。${plain}"
@@ -863,32 +1286,40 @@ install_xray() {
     install_deps
     enable_bbr
     install_or_update_xray_core "install"
+    check_and_optimize_dns "install" || true
     detect_public_ips
 
     local OLD_PORT=""
     local DEF_SNI=""
     local DEF_NAME="xmgr-links"
+    local OLD_SUB_TOKEN=""
     if [ -f "$CACHE_FILE" ]; then
         # shellcheck disable=SC1090
         source "$CACHE_FILE"
         OLD_PORT="${XRAY_PORT:-}"
         DEF_SNI="${XRAY_SNI:-}"
         DEF_NAME="${XRAY_NAME:-$DEF_NAME}"
+        OLD_SUB_TOKEN="${XRAY_SUB_TOKEN:-}"
     fi
 
     # ---- 步骤 1: 全自动配置最优双栈监听与默认连接地址 ----
     local CONNECT_HOST=""
     local LISTEN_ADDR="0.0.0.0"
+    local LISTEN_MODE="single"
+    local IS_DUAL_STACK=0
 
     echo ""
     if [ -n "$VPS_IPV4" ] && [ -n "$VPS_IPV6" ]; then
+        IS_DUAL_STACK=1
         CONNECT_HOST="$VPS_IPV4"
         if [ "$(cat /proc/sys/net/ipv6/bindv6only 2>/dev/null || echo 1)" = "0" ]; then
             LISTEN_ADDR="::"
-            echo -e "网络环境: ${green}双栈网络${plain} | 已自动启用服务端双栈自适应监听"
+            LISTEN_MODE="single"
+            echo -e "网络环境: ${green}双栈网络${plain} (IPv4: ${VPS_IPV4} | IPv6: ${VPS_IPV6}) | 已启用自适应双栈监听 (::)"
         else
             LISTEN_ADDR="0.0.0.0"
-            echo -e "网络环境: ${green}双栈网络${plain} | 已自动选用 IPv4 接入"
+            LISTEN_MODE="dual_split"
+            echo -e "网络环境: ${green}双栈网络${plain} (IPv4: ${VPS_IPV4} | IPv6: ${VPS_IPV6}) | 已启用双监听 (0.0.0.0 + ::)"
         fi
     elif [ -n "$VPS_IPV4" ]; then
         CONNECT_HOST="$VPS_IPV4"
@@ -911,6 +1342,7 @@ install_xray() {
     local PORT=""
     local USE_LOCAL_SITE=0
     local TAKEOVER_443=0
+    local USING_LOCAL_CADDY=0
 
     if detect_local_websites; then
         local ext_opt=$(( ${#VALID_LOCAL_DOMAINS[@]} + 1 ))
@@ -926,7 +1358,7 @@ install_xray() {
             echo -e "${red}[错误] 请输入 1-${ext_opt} 之间的序号。${plain}"
         done
 
-        if [ "$sel" -gt 0 ]; then
+        if [ "$sel" -lt "$ext_opt" ]; then
             USE_LOCAL_SITE=1
             SNI="${VALID_LOCAL_DOMAINS[$((sel - 1))]}"
 
@@ -934,8 +1366,10 @@ install_xray() {
                 ensure_static_site_files "0"
             fi
 
+            local active_local_port="$LOCAL_WEB_PORT"
             if [ "$ALREADY_MIGRATED" -eq 1 ]; then
                 TAKEOVER_443=1
+                active_local_port="8443"
                 TARGET_ADDR=$(format_host_port "$LOCAL_PROBE_IP" "8443")
             else
                 local port443_proc
@@ -943,8 +1377,10 @@ install_xray() {
                 if echo "$port443_proc" | grep -q '"caddy"' && grep -q "# Managed by xmgr" "$CADDY_FILE" 2>/dev/null; then
                     if migrate_local_web_to_8443 "$SNI"; then
                         TAKEOVER_443=1
+                        active_local_port="8443"
                         TARGET_ADDR=$(format_host_port "$LOCAL_PROBE_IP" "8443")
                     else
+                        active_local_port="443"
                         TARGET_ADDR=$(format_host_port "$LOCAL_PROBE_IP" "443")
                     fi
                 else
@@ -954,15 +1390,22 @@ install_xray() {
                     read -p "是否接管 443 端口？(y/N): " take_443
                     if [[ "$take_443" =~ ^[Yy]$ ]] && migrate_local_web_to_8443 "$SNI"; then
                         TAKEOVER_443=1
+                        active_local_port="8443"
                         if ss -tln 2>/dev/null | grep -q "127.0.0.1:8443"; then
                             TARGET_ADDR="127.0.0.1:8443"
                         else
                             TARGET_ADDR="[::1]:8443"
                         fi
                     else
+                        active_local_port="443"
                         TARGET_ADDR=$(format_host_port "$LOCAL_PROBE_IP" "443")
                     fi
                 fi
+            fi
+
+            if ss -tlnp 2>/dev/null | grep -E "(:${active_local_port}|\[::\]:${active_local_port}|127\.0\.0\.1:${active_local_port}|\[::1\]:${active_local_port})\s" | grep -q '"caddy"'; then
+                USING_LOCAL_CADDY=1
+                ensure_caddy_enabled || echo -e "${red}[警告] 检测到本地 Caddy 未能确认开机自启，请留意重启后可能影响 Reality 连接！${plain}"
             fi
         fi
     else
@@ -977,9 +1420,11 @@ install_xray() {
         if [ "$site_plan" = "1" ]; then
             if setup_caddy_site "install"; then
                 USE_LOCAL_SITE=1
+                USING_LOCAL_CADDY=1
                 SNI="$SETUP_CADDY_DOMAIN"
                 TARGET_ADDR="$SETUP_CADDY_TARGET"
                 TAKEOVER_443="$SETUP_CADDY_TAKEOVER"
+                ensure_caddy_enabled || true
             else
                 echo -e "${yellow}[提示] 自动建站未完成，将转为使用外部伪装域名。${plain}"
             fi
@@ -1024,14 +1469,105 @@ install_xray() {
         done
     fi
 
-    # 若本地直连域名同时具备指向本机的双栈 A + AAAA 记录，单链接直接用域名实现客户端自动双栈匹配
-    if [ "$USE_LOCAL_SITE" -eq 1 ] && [ -n "$VPS_IPV4" ] && [ -n "$VPS_IPV6" ]; then
-        local d4 d6
-        d4=$(getent ahostsv4 "$SNI" 2>/dev/null | awk '{print $1; exit}')
-        d6=$(getent ahostsv6 "$SNI" 2>/dev/null | awk '{print $1; exit}')
-        if [ "$d4" = "$VPS_IPV4" ] && [ "$d6" = "$VPS_IPV6" ]; then
+    # ---- 步骤 2b: 节点连接地址策略（优先走域名，双栈拆分独立 IPv4 / IPv6 节点） ----
+    local HOST_V4=""
+    local HOST_V6=""
+    if [ "$IS_DUAL_STACK" -eq 1 ]; then
+        echo ""
+        echo -e "${cyan}双栈链接策略: 优先使用专属 A/AAAA 子域名，未配置时回退裸 IP（两条链接 sni 始终走 ${SNI}）${plain}"
+
+        if [ "$USE_LOCAL_SITE" -eq 1 ]; then
+            if is_domain_v4_only_for_vps "$SNI"; then
+                HOST_V4="$SNI"
+            fi
+            if is_domain_v6_only_for_vps "$SNI"; then
+                HOST_V6="$SNI"
+            fi
+
+            local base_candidates=("$SNI")
+            if [[ "$SNI" == *.*.* ]]; then
+                base_candidates+=("${SNI#*.}")
+            fi
+            local base
+            for base in "${base_candidates[@]}"; do
+                if [ -z "$HOST_V4" ] && is_domain_v4_only_for_vps "v4.${base}"; then
+                    HOST_V4="v4.${base}"
+                fi
+                if [ -z "$HOST_V6" ] && is_domain_v6_only_for_vps "v6.${base}"; then
+                    HOST_V6="v6.${base}"
+                fi
+            done
+        fi
+
+        if [ -n "$HOST_V4" ]; then
+            echo -e "  IPv4 节点: ${green}${HOST_V4}${plain} (已自动匹配专属 A 记录域名 ✓)"
+        else
+            local custom_v4=""
+            while true; do
+                read -p "$(echo -e "  可选 IPv4 专属域名(仅 A 记录) [直接回车回退裸 IP: ${green}${VPS_IPV4}${plain}]: ")" custom_v4
+                custom_v4=$(echo "$custom_v4" | xargs | tr '[:upper:]' '[:lower:]')
+                if [ -z "$custom_v4" ]; then
+                    HOST_V4="$VPS_IPV4"
+                    break
+                fi
+                if ! [[ "$custom_v4" =~ ^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}$ ]]; then
+                    echo -e "  ${red}[错误] 域名格式无效，请重新输入。${plain}"
+                    continue
+                fi
+                if is_domain_v4_only_for_vps "$custom_v4"; then
+                    HOST_V4="$custom_v4"
+                    echo -e "  ${green}[通过] ${HOST_V4} 仅解析到本机 IPv4 (${VPS_IPV4})。${plain}"
+                    break
+                else
+                    echo -e "  ${yellow}[警告] ${custom_v4} 解析结果 (${DOM_IP4:-无}/${DOM_IP6:-无}) 并非仅指向本机 IPv4 (${VPS_IPV4})。${plain}"
+                    read -p "  仍强制使用该域名吗？(y/N): " force_v4
+                    if [[ "$force_v4" =~ ^[Yy]$ ]]; then
+                        HOST_V4="$custom_v4"
+                        break
+                    fi
+                fi
+            done
+        fi
+
+        if [ -n "$HOST_V6" ]; then
+            echo -e "  IPv6 节点: ${green}${HOST_V6}${plain} (已自动匹配专属 AAAA 记录域名 ✓)"
+        else
+            local custom_v6=""
+            while true; do
+                read -p "$(echo -e "  可选 IPv6 专属域名(仅 AAAA 记录) [直接回车回退裸 IP: ${green}${VPS_IPV6}${plain}]: ")" custom_v6
+                custom_v6=$(echo "$custom_v6" | xargs | tr '[:upper:]' '[:lower:]')
+                if [ -z "$custom_v6" ]; then
+                    HOST_V6="$VPS_IPV6"
+                    break
+                fi
+                if ! [[ "$custom_v6" =~ ^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}$ ]]; then
+                    echo -e "  ${red}[错误] 域名格式无效，请重新输入。${plain}"
+                    continue
+                fi
+                if is_domain_v6_only_for_vps "$custom_v6"; then
+                    HOST_V6="$custom_v6"
+                    echo -e "  ${green}[通过] ${HOST_V6} 仅解析到本机 IPv6 (${VPS_IPV6})。${plain}"
+                    break
+                else
+                    echo -e "  ${yellow}[警告] ${custom_v6} 解析结果 (${DOM_IP4:-无}/${DOM_IP6:-无}) 并非仅指向本机 IPv6 (${VPS_IPV6})。${plain}"
+                    read -p "  仍强制使用该域名吗？(y/N): " force_v6
+                    if [[ "$force_v6" =~ ^[Yy]$ ]]; then
+                        HOST_V6="$custom_v6"
+                        break
+                    fi
+                fi
+            done
+        fi
+
+        CONNECT_HOST="$HOST_V4"
+    elif [ "$USE_LOCAL_SITE" -eq 1 ]; then
+        resolve_domain_ips "$SNI"
+        if [ -n "$VPS_IPV4" ] && [ "$DOM_IP4" = "$VPS_IPV4" ]; then
             CONNECT_HOST="$SNI"
-            echo -e "链接策略: ${cyan}检测到域名已直连双栈解析，节点链接将使用域名以实现客户端 IPv4/IPv6 自动匹配${plain}"
+            echo -e "链接策略: ${cyan}优先走域名 (${CONNECT_HOST})${plain}"
+        elif [ -n "$VPS_IPV6" ] && [ "$DOM_IP6" = "$VPS_IPV6" ]; then
+            CONNECT_HOST="$SNI"
+            echo -e "链接策略: ${cyan}优先走域名 (${CONNECT_HOST})${plain}"
         fi
     fi
 
@@ -1099,6 +1635,7 @@ install_xray() {
     mkdir -p "$CONFIG_DIR"
 
     jq -n \
+        --arg mode "$LISTEN_MODE" \
         --arg listen "$LISTEN_ADDR" \
         --argjson port "$PORT" \
         --arg uuid "$UUID" \
@@ -1108,39 +1645,48 @@ install_xray() {
         --arg sni "$SNI" \
         --arg priv "$PRIVATE_KEY" \
         --arg sid "$SHORT_ID" \
-        '{
-          log: { loglevel: "warning" },
-          inbounds: [
-            {
-              listen: $listen,
-              port: $port,
-              protocol: "vless",
-              settings: {
-                clients: [
-                  { id: $uuid, flow: $flow }
-                ],
-                decryption: "none"
-              },
-              streamSettings: {
-                network: $network,
-                security: "reality",
-                realitySettings: {
-                  show: false,
-                  target: $target,
-                  xver: 0,
-                  serverNames: [$sni],
-                  privateKey: $priv,
-                  maxTimeDiff: 300000,
-                  shortIds: [$sid]
-                }
-              },
-              sniffing: {
-                enabled: true,
-                destOverride: ["http", "tls", "quic"],
-                routeOnly: true
+        '(
+          {
+            port: $port,
+            protocol: "vless",
+            settings: {
+              clients: [
+                { id: $uuid, flow: $flow }
+              ],
+              decryption: "none"
+            },
+            streamSettings: {
+              network: $network,
+              security: "reality",
+              realitySettings: {
+                show: false,
+                target: $target,
+                xver: 0,
+                serverNames: [$sni],
+                privateKey: $priv,
+                maxTimeDiff: 300000,
+                shortIds: [$sid]
               }
+            },
+            sniffing: {
+              enabled: true,
+              destOverride: ["http", "tls", "quic"],
+              routeOnly: true
             }
-          ],
+          }
+        ) as $base |
+        {
+          log: { loglevel: "warning" },
+          inbounds: (
+            if $mode == "dual_split" then
+              [
+                ($base + { tag: "vless-v4", listen: "0.0.0.0" }),
+                ($base + { tag: "vless-v6", listen: "::" })
+              ]
+            else
+              [ ($base + { listen: $listen }) ]
+            end
+          ),
           outbounds: [
             { protocol: "freedom", tag: "direct" }
           ]
@@ -1155,6 +1701,49 @@ install_xray() {
     fi
 
     apply_port_firewall "$PORT" "$OLD_PORT"
+
+    if [ "$USING_LOCAL_CADDY" -eq 1 ]; then
+        ensure_caddy_enabled || echo -e "${red}[警告] 本地 Caddy 自启状态异常，请重启前执行: systemctl enable --now caddy${plain}"
+        configure_xray_caddy_ordering 1
+    else
+        configure_xray_caddy_ordering 0
+    fi
+
+    # 若本地 Caddy 由 xmgr 托管，生成随机路径 Base64 订阅（包含双栈独立节点）
+    local SUB_TOKEN=""
+    local SUB_URL=""
+    if [ "$USING_LOCAL_CADDY" -eq 1 ] && [ -f "$CADDY_FILE" ] && grep -q "# Managed by xmgr" "$CADDY_FILE" 2>/dev/null; then
+        if [[ "$OLD_SUB_TOKEN" =~ ^[a-fA-F0-9]{16,64}$ ]]; then
+            SUB_TOKEN="$OLD_SUB_TOKEN"
+        elif [ -f "$SUB_TOKEN_FILE" ]; then
+            local saved_tok
+            saved_tok=$(tr -d '[:space:]' < "$SUB_TOKEN_FILE" 2>/dev/null || true)
+            [[ "$saved_tok" =~ ^[a-fA-F0-9]{16,64}$ ]] && SUB_TOKEN="$saved_tok"
+        fi
+        [ -z "$SUB_TOKEN" ] && SUB_TOKEN=$(openssl rand -hex 16)
+
+        local sub_links=()
+        if [ -n "$HOST_V4" ] && [ -n "$HOST_V6" ]; then
+            sub_links+=("$(build_vless_link "$UUID" "$HOST_V4" "$PORT" "$SNI" "$FP" "$FLOW_VAL" "$PUBLIC_KEY" "$SHORT_ID" "${LINK_NAME}-IPv4")")
+            sub_links+=("$(build_vless_link "$UUID" "$HOST_V6" "$PORT" "$SNI" "$FP" "$FLOW_VAL" "$PUBLIC_KEY" "$SHORT_ID" "${LINK_NAME}-IPv6")")
+        else
+            sub_links+=("$(build_vless_link "$UUID" "$CONNECT_HOST" "$PORT" "$SNI" "$FP" "$FLOW_VAL" "$PUBLIC_KEY" "$SHORT_ID" "$LINK_NAME")")
+        fi
+
+        generate_subscription_file "$SUB_TOKEN" "$LINK_NAME" "${sub_links[@]}"
+        local caddy_mode="standard"
+        [ "$TAKEOVER_443" -eq 1 ] && caddy_mode="takeover"
+        local caddy_bak="/var/backups/caddyfile_bak_$(date +%Y%m%d_%H%M%S)"
+        mkdir -p /var/backups
+        cp -f "$CADDY_FILE" "$caddy_bak"
+        write_caddyfile "$SNI" "$caddy_mode" "$SUB_TOKEN"
+        if reload_caddy_safe "$caddy_bak"; then
+            SUB_URL="https://${SNI}/sub/${SUB_TOKEN}"
+        else
+            echo -e "${yellow}[提示] Caddy 订阅路由重载失败，已回滚 Caddyfile，节点直连不受影响。${plain}"
+            SUB_TOKEN=""
+        fi
+    fi
 
     systemctl enable xray >/dev/null 2>&1 || true
     if ! systemctl restart xray || ! systemctl is-active --quiet xray; then
@@ -1171,6 +1760,11 @@ install_xray() {
         printf 'XRAY_PBK=%q\n' "$PUBLIC_KEY"
         printf 'XRAY_SID=%q\n' "$SHORT_ID"
         printf 'XRAY_IP=%q\n' "$CONNECT_HOST"
+        printf 'XRAY_HOST_V4=%q\n' "$HOST_V4"
+        printf 'XRAY_HOST_V6=%q\n' "$HOST_V6"
+        printf 'XRAY_SUB_TOKEN=%q\n' "$SUB_TOKEN"
+        printf 'XRAY_SUB_URL=%q\n' "$SUB_URL"
+        printf 'XRAY_USE_LOCAL_CADDY=%q\n' "$USING_LOCAL_CADDY"
         printf 'XRAY_FLOW=%q\n' "$FLOW_VAL"
         printf 'XRAY_FP=%q\n' "$FP"
     } > "$CACHE_FILE"
@@ -1192,27 +1786,47 @@ show_link() {
     # shellcheck disable=SC1090
     source "$CACHE_FILE"
 
-    local uri_host="$XRAY_IP"
-    [[ "$uri_host" == *:* ]] && uri_host="[${uri_host}]"
-
     local fp_param="${XRAY_FP:-chrome}"
     local flow_param="${XRAY_FLOW:-xtls-rprx-vision}"
-
-    local link="vless://${XRAY_UUID}@${uri_host}:${XRAY_PORT}?encryption=none&flow=$(urlencode "$flow_param")&security=reality&sni=$(urlencode "$XRAY_SNI")&fp=$(urlencode "$fp_param")&pbk=$(urlencode "$XRAY_PBK")&sid=$(urlencode "$XRAY_SID")&type=tcp&headerType=none#$(urlencode "$XRAY_NAME")"
 
     echo -e "${green}=================================================${plain}"
     echo -e "${green}                 Xray 节点配置信息               ${plain}"
     echo -e "${green}=================================================${plain}"
     echo -e " 节点备注  : ${green}${XRAY_NAME}${plain}"
-    echo -e " 连接地址  : ${green}${XRAY_IP}${plain}"
+    if [ -n "${XRAY_HOST_V4:-}" ] && [ -n "${XRAY_HOST_V6:-}" ]; then
+        echo -e " IPv4 地址 : ${green}${XRAY_HOST_V4}${plain}"
+        echo -e " IPv6 地址 : ${green}${XRAY_HOST_V6}${plain}"
+    else
+        echo -e " 连接地址  : ${green}${XRAY_IP}${plain}"
+    fi
     echo -e " 连接端口  : ${green}${XRAY_PORT}${plain}"
     echo -e " 伪装域名  : ${green}${XRAY_SNI}${plain}"
     echo -e " 用户 UUID : ${green}${XRAY_UUID}${plain}"
     echo -e " 公钥 PBK  : ${green}${XRAY_PBK}${plain}"
     echo -e " 短身份码  : ${green}${XRAY_SID}${plain}"
     echo -e "${green}=================================================${plain}"
-    echo -e " 节点链接 (完整复制后导入客户端):"
-    echo -e "${yellow}${link}${plain}"
+
+    if [ -n "${XRAY_HOST_V4:-}" ] && [ -n "${XRAY_HOST_V6:-}" ]; then
+        local link_v4 link_v6
+        link_v4=$(build_vless_link "$XRAY_UUID" "$XRAY_HOST_V4" "$XRAY_PORT" "$XRAY_SNI" "$fp_param" "$flow_param" "$XRAY_PBK" "$XRAY_SID" "${XRAY_NAME}-IPv4")
+        link_v6=$(build_vless_link "$XRAY_UUID" "$XRAY_HOST_V6" "$XRAY_PORT" "$XRAY_SNI" "$fp_param" "$flow_param" "$XRAY_PBK" "$XRAY_SID" "${XRAY_NAME}-IPv6")
+        echo -e " IPv4 节点链接:"
+        echo -e "${yellow}${link_v4}${plain}"
+        echo ""
+        echo -e " IPv6 节点链接:"
+        echo -e "${yellow}${link_v6}${plain}"
+    else
+        local link
+        link=$(build_vless_link "$XRAY_UUID" "$XRAY_IP" "$XRAY_PORT" "$XRAY_SNI" "$fp_param" "$flow_param" "$XRAY_PBK" "$XRAY_SID" "$XRAY_NAME")
+        echo -e " 节点链接 (完整复制后导入客户端):"
+        echo -e "${yellow}${link}${plain}"
+    fi
+
+    if [ -n "${XRAY_SUB_URL:-}" ]; then
+        echo ""
+        echo -e " Hiddify / 通用订阅链接 (自动包含双栈节点，可在客户端开启 Auto 测速选路):"
+        echo -e "${cyan}${XRAY_SUB_URL}${plain}"
+    fi
     echo -e "${green}=================================================${plain}"
     echo ""
 }
@@ -1249,6 +1863,23 @@ show_status() {
     xray version 2>/dev/null | head -n 2 || echo "未检测到 Xray 内核"
     echo -e "${green}================= Xray 服务运行状态 =================${plain}"
     systemctl status xray --no-pager | head -n 12
+    if command -v caddy >/dev/null 2>&1 || [ -f "$XRAY_CADDY_DROPIN" ]; then
+        echo -e "${green}================= Caddy 运行与自启状态 ==============${plain}"
+        local caddy_active caddy_enabled
+        caddy_active=$(systemctl is-active caddy 2>/dev/null || echo "unknown")
+        caddy_enabled=$(systemctl is-enabled caddy 2>/dev/null || echo "unknown")
+        if [ "$caddy_active" = "active" ]; then
+            echo -e " 运行状态 : ${green}${caddy_active}${plain}"
+        else
+            echo -e " 运行状态 : ${red}${caddy_active}${plain}"
+        fi
+        if [ "$caddy_enabled" = "enabled" ]; then
+            echo -e " 开机自启 : ${green}${caddy_enabled}${plain}"
+        else
+            echo -e " 开机自启 : ${red}${caddy_enabled} (警告: 重启后可能导致 Reality 断连，建议执行 systemctl enable caddy)${plain}"
+        fi
+        systemctl status caddy --no-pager 2>/dev/null | head -n 8 || true
+    fi
     echo -e "${green}================= 最近 15 条运行日志 ================${plain}"
     journalctl -u xray -n 15 --no-pager
     echo -e "${green}=====================================================${plain}"
@@ -1265,10 +1896,11 @@ uninstall_xray() {
             source "$CACHE_FILE"
             [ -n "${XRAY_PORT:-}" ] && remove_port_firewall "$XRAY_PORT"
         fi
+        configure_xray_caddy_ordering 0
         systemctl stop xray >/dev/null 2>&1 || true
         systemctl disable xray >/dev/null 2>&1 || true
         bash -c "$(curl -fsSL "$XRAY_INSTALL_URL")" @ remove >/dev/null 2>&1 || true
-        rm -rf "$CONFIG_DIR"
+        rm -rf "$CONFIG_DIR" "$SUB_DIR"
         rm -f "$SYSCTL_FILE" "$SCRIPT_PATH"
         sysctl --system >/dev/null 2>&1 || true
 
@@ -1279,6 +1911,15 @@ uninstall_xray() {
                 systemctl disable caddy >/dev/null 2>&1 || true
                 rm -f "$CADDY_FILE"
                 rm -rf "$SITE_ROOT"
+            else
+                local kept_dom=""
+                kept_dom=$(grep -oE '^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}' "$CADDY_FILE" 2>/dev/null | head -n 1 || true)
+                if [ -n "$kept_dom" ]; then
+                    local kept_mode="standard"
+                    grep -q "Primary Port Takeover Mode" "$CADDY_FILE" 2>/dev/null && kept_mode="takeover"
+                    write_caddyfile "$kept_dom" "$kept_mode" ""
+                    reload_caddy_safe "" || true
+                fi
             fi
         fi
 
@@ -1298,12 +1939,13 @@ show_help() {
     echo -e " Xray (VLESS + Reality) 命令行管理脚本"
     echo -e " 使用方法: ${green}xmgr${plain} [命令]"
     echo ""
-    echo -e "   ${green}install${plain}   - 一键部署或重配节点 (自动检测站点/自动建站)"
+    echo -e "   ${green}install${plain}   - 一键部署或重配节点 (自动检测站点/双栈链接/DNS测速)"
     echo -e "   ${green}site${plain}      - 部署或拉取更新 GitHub 托管的静态站点页面"
+    echo -e "   ${green}dns${plain}       - 检测系统 DNS 解析延迟并推荐切换低延迟 DNS"
     echo -e "   ${green}update${plain}    - 仅升级 Xray-core 内核 (保留现有密钥与链接)"
-    echo -e "   ${green}link${plain}      - 查看当前节点参数与订阅链接"
+    echo -e "   ${green}link${plain}      - 查看当前节点参数、双栈链接与订阅地址"
     echo -e "   ${green}restart${plain}   - 重启 Xray 核心服务"
-    echo -e "   ${green}status${plain}    - 查看内核版本、服务运行状态与系统日志"
+    echo -e "   ${green}status${plain}    - 查看内核版本、Xray/Caddy 服务与自启状态及日志"
     echo -e "   ${green}uninstall${plain} - 彻底卸载 Xray 并清理防火墙与残留配置"
     echo -e "   ${green}help${plain}      - 显示当前帮助信息"
     echo ""
@@ -1312,6 +1954,7 @@ show_help() {
 case "${1:-}" in
     install)   install_xray ;;
     site)      setup_caddy_site "standalone" ;;
+    dns)       check_and_optimize_dns "standalone" ;;
     update)    update_xray ;;
     link)      show_link ;;
     restart)
