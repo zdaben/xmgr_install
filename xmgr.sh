@@ -292,9 +292,9 @@ is_private_dns_ip() {
 
 dns_provider_label() {
     case "$1" in
-        1.1.1.1|1.0.0.1|2606:4700:4700::1111) echo "Cloudflare" ;;
-        8.8.8.8|8.8.4.4|2001:4860:4860::8888) echo "Google" ;;
-        9.9.9.9|2620:fe::fe)                  echo "Quad9" ;;
+        1.1.1.1|1.0.0.1|2606:4700:4700::1111|2606:4700:4700::1001) echo "Cloudflare" ;;
+        8.8.8.8|8.8.4.4|2001:4860:4860::8888|2001:4860:4860::8844) echo "Google" ;;
+        9.9.9.9|2620:fe::fe)                                       echo "Quad9" ;;
         *)
             if is_private_dns_ip "$1"; then
                 echo "内网 DNS"
@@ -303,6 +303,19 @@ dns_provider_label() {
             fi
             ;;
     esac
+}
+
+probe_outbound_ms() {
+    local family="$1"
+    local url="https://www.google.com/generate_204"
+    local raw code tcp_s tot_s
+    raw=$(curl "$family" -o /dev/null -s -m 3 -w "%{http_code} %{time_connect} %{time_total}" "$url" 2>/dev/null || true)
+    read -r code tcp_s tot_s <<< "$raw"
+    if [[ "$code" =~ ^[23][0-9][0-9]$ ]] && [[ "$tot_s" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+        awk -v c="$tcp_s" -v t="$tot_s" 'BEGIN { printf "%d %d", int(c*1000+0.5), int(t*1000+0.5) }'
+        return 0
+    fi
+    return 1
 }
 
 measure_dns_ms() {
@@ -1345,6 +1358,7 @@ install_xray() {
     local OLD_SUB_TOKEN=""
     local OLD_HOST_V4=""
     local OLD_HOST_V6=""
+    local OLD_OUT_STRATEGY="AsIs"
     if [ -f "$CACHE_FILE" ]; then
         # shellcheck disable=SC1090
         source "$CACHE_FILE"
@@ -1354,6 +1368,7 @@ install_xray() {
         OLD_SUB_TOKEN="${XRAY_SUB_TOKEN:-}"
         OLD_HOST_V4="${XRAY_HOST_V4:-}"
         OLD_HOST_V6="${XRAY_HOST_V6:-}"
+        OLD_OUT_STRATEGY="${XRAY_OUT_STRATEGY:-AsIs}"
     fi
 
     # ---- 步骤 1: 全自动配置最优双栈监听与默认连接地址 ----
@@ -1528,9 +1543,20 @@ install_xray() {
     local HOST_V6=""
     if [ "$IS_DUAL_STACK" -eq 1 ]; then
         echo ""
-        echo -e "${cyan}双栈链接策略: 优先使用专属 A/AAAA 子域名，未配置时回退裸 IP（两条链接 sni 始终走 ${SNI}）${plain}"
+        echo -e "${cyan}双栈链接策略: 拆分为 IPv4 / IPv6 两条独立链接（sni 始终走 ${SNI}）${plain}"
 
+        local rec_base=""
+        local rec_v4=""
+        local rec_v6=""
         if [ "$USE_LOCAL_SITE" -eq 1 ]; then
+            if [[ "$SNI" == *.*.* ]]; then
+                rec_base="${SNI#*.}"
+            else
+                rec_base="$SNI"
+            fi
+            rec_v4="v4.${rec_base}"
+            rec_v6="v6.${rec_base}"
+
             if is_domain_v4_only_for_vps "$SNI"; then
                 HOST_V4="$SNI"
             fi
@@ -1538,10 +1564,7 @@ install_xray() {
                 HOST_V6="$SNI"
             fi
 
-            local base_candidates=("$SNI")
-            if [[ "$SNI" == *.*.* ]]; then
-                base_candidates+=("${SNI#*.}")
-            fi
+            local base_candidates=("$rec_base" "$SNI")
             local base
             for base in "${base_candidates[@]}"; do
                 if [ -z "$HOST_V4" ] && is_domain_v4_only_for_vps "v4.${base}"; then
@@ -1553,90 +1576,126 @@ install_xray() {
             done
         fi
 
-        if [ -n "$HOST_V4" ]; then
-            echo -e "  IPv4 节点: ${green}${HOST_V4}${plain} (已自动匹配专属 A 记录域名 ✓)"
-        else
-            local def_v4_disp="$VPS_IPV4"
-            local def_v4_is_dom=0
-            if [[ "$OLD_HOST_V4" =~ ^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}$ ]]; then
-                def_v4_disp="$OLD_HOST_V4"
-                def_v4_is_dom=1
-            fi
-            local custom_v4=""
-            while true; do
-                if [ "$def_v4_is_dom" -eq 1 ]; then
-                    read -p "$(echo -e "  可选 IPv4 专属域名(仅 A 记录) [直接回车沿用: ${green}${def_v4_disp}${plain}]: ")" custom_v4
-                else
-                    read -p "$(echo -e "  可选 IPv4 专属域名(仅 A 记录) [直接回车回退裸 IP: ${green}${def_v4_disp}${plain}]: ")" custom_v4
-                fi
-                custom_v4=${custom_v4:-$( [ "$def_v4_is_dom" -eq 1 ] && echo "$def_v4_disp" || echo "" )}
-                custom_v4=$(echo "$custom_v4" | xargs | tr '[:upper:]' '[:lower:]')
-                if [ -z "$custom_v4" ]; then
-                    HOST_V4="$VPS_IPV4"
-                    break
-                fi
-                if ! [[ "$custom_v4" =~ ^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}$ ]]; then
-                    echo -e "  ${red}[错误] 域名格式无效，请重新输入。${plain}"
-                    continue
-                fi
-                if is_domain_v4_only_for_vps "$custom_v4"; then
-                    HOST_V4="$custom_v4"
-                    echo -e "  ${green}[通过] ${HOST_V4} 仅解析到本机 IPv4 (${VPS_IPV4})。${plain}"
-                    break
-                else
-                    echo -e "  ${yellow}[警告] ${custom_v4} 解析结果 (${DOM_IP4:-无}/${DOM_IP6:-无}) 并非仅指向本机 IPv4 (${VPS_IPV4})。${plain}"
-                    read -p "  仍强制使用该域名吗？(y/N): " force_v4
-                    if [[ "$force_v4" =~ ^[Yy]$ ]]; then
-                        HOST_V4="$custom_v4"
-                        break
-                    fi
-                    def_v4_is_dom=0
-                    def_v4_disp="$VPS_IPV4"
-                fi
-            done
+        # 复用上次自定义且仍有效的专属域名
+        if [ -z "$HOST_V4" ] && [[ "$OLD_HOST_V4" =~ ^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}$ ]] && is_domain_v4_only_for_vps "$OLD_HOST_V4"; then
+            HOST_V4="$OLD_HOST_V4"
+        fi
+        if [ -z "$HOST_V6" ] && [[ "$OLD_HOST_V6" =~ ^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}$ ]] && is_domain_v6_only_for_vps "$OLD_HOST_V6"; then
+            HOST_V6="$OLD_HOST_V6"
         fi
 
-        if [ -n "$HOST_V6" ]; then
-            echo -e "  IPv6 节点: ${green}${HOST_V6}${plain} (已自动匹配专属 AAAA 记录域名 ✓)"
-        else
-            local def_v6_disp="$VPS_IPV6"
-            local def_v6_is_dom=0
-            if [[ "$OLD_HOST_V6" =~ ^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}$ ]]; then
-                def_v6_disp="$OLD_HOST_V6"
-                def_v6_is_dom=1
+        [ -n "$HOST_V4" ] && echo -e "  IPv4 节点: ${green}${HOST_V4}${plain} (已自动匹配仅 A 记录域名 ✓)"
+        [ -n "$HOST_V6" ] && echo -e "  IPv6 节点: ${green}${HOST_V6}${plain} (已自动匹配仅 AAAA 记录域名 ✓)"
+
+        if [ -z "$HOST_V4" ] || [ -z "$HOST_V6" ]; then
+            local disp_v4="${HOST_V4:-$VPS_IPV4}"
+            local disp_v6="${HOST_V6:-$VPS_IPV6}"
+            echo ""
+            if [ -n "$rec_v4" ]; then
+                echo -e "  提示: 若想两条链接都走域名，只需在 DNS 面板添加灰云记录（无需建站或申请证书）："
+                [ -z "$HOST_V4" ] && echo -e "    ${cyan}${rec_v4}${plain} -> ${green}A ${VPS_IPV4}${plain}"
+                [ -z "$HOST_V6" ] && echo -e "    ${cyan}${rec_v6}${plain} -> ${green}AAAA ${VPS_IPV6}${plain}"
+                echo ""
+                echo -e "  [${green}1${plain}] 免配解析，直接使用 IPv4=${disp_v4} / IPv6=${disp_v6}（立即可用，默认）"
+                echo -e "  [${green}2${plain}] 使用默认子域名 ${HOST_V4:-$rec_v4} / ${HOST_V6:-$rec_v6}（需已添加上述 DNS 解析）"
+                echo -e "  [${green}3${plain}] 手动输入其他专属 v4 / v6 子域名"
+                local ds_choice
+                read -p "  请选择 [默认: 1]: " ds_choice
+                ds_choice=${ds_choice:-1}
+            else
+                echo -e "  [${green}1${plain}] 免配解析，直接使用 IPv4=${disp_v4} / IPv6=${disp_v6}（立即可用，默认）"
+                echo -e "  [${green}3${plain}] 手动输入专属 v4 / v6 子域名（仅 A / 仅 AAAA 记录）"
+                local ds_choice
+                read -p "  请选择 [默认: 1]: " ds_choice
+                ds_choice=${ds_choice:-1}
             fi
-            local custom_v6=""
-            while true; do
-                if [ "$def_v6_is_dom" -eq 1 ]; then
-                    read -p "$(echo -e "  可选 IPv6 专属域名(仅 AAAA 记录) [直接回车沿用: ${green}${def_v6_disp}${plain}]: ")" custom_v6
-                else
-                    read -p "$(echo -e "  可选 IPv6 专属域名(仅 AAAA 记录) [直接回车回退裸 IP: ${green}${def_v6_disp}${plain}]: ")" custom_v6
-                fi
-                custom_v6=${custom_v6:-$( [ "$def_v6_is_dom" -eq 1 ] && echo "$def_v6_disp" || echo "" )}
-                custom_v6=$(echo "$custom_v6" | xargs | tr '[:upper:]' '[:lower:]')
-                if [ -z "$custom_v6" ]; then
-                    HOST_V6="$VPS_IPV6"
-                    break
-                fi
-                if ! [[ "$custom_v6" =~ ^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}$ ]]; then
-                    echo -e "  ${red}[错误] 域名格式无效，请重新输入。${plain}"
-                    continue
-                fi
-                if is_domain_v6_only_for_vps "$custom_v6"; then
-                    HOST_V6="$custom_v6"
-                    echo -e "  ${green}[通过] ${HOST_V6} 仅解析到本机 IPv6 (${VPS_IPV6})。${plain}"
-                    break
-                else
-                    echo -e "  ${yellow}[警告] ${custom_v6} 解析结果 (${DOM_IP4:-无}/${DOM_IP6:-无}) 并非仅指向本机 IPv6 (${VPS_IPV6})。${plain}"
-                    read -p "  仍强制使用该域名吗？(y/N): " force_v6
-                    if [[ "$force_v6" =~ ^[Yy]$ ]]; then
-                        HOST_V6="$custom_v6"
+
+            if [ "$ds_choice" = "2" ] && [ -n "$rec_v4" ]; then
+                while true; do
+                    local ok_v4=1 ok_v6=1
+                    if [ -z "$HOST_V4" ]; then
+                        if is_domain_v4_only_for_vps "$rec_v4"; then
+                            HOST_V4="$rec_v4"
+                            echo -e "  ${green}[通过] ${rec_v4} 仅解析到本机 IPv4 (${VPS_IPV4})${plain}"
+                        else
+                            ok_v4=0
+                            echo -e "  ${yellow}[未就绪] ${rec_v4} 当前解析 (${DOM_IP4:-无}/${DOM_IP6:-无}) 并非仅指向本机 IPv4 (${VPS_IPV4})${plain}"
+                        fi
+                    fi
+                    if [ -z "$HOST_V6" ]; then
+                        if is_domain_v6_only_for_vps "$rec_v6"; then
+                            HOST_V6="$rec_v6"
+                            echo -e "  ${green}[通过] ${rec_v6} 仅解析到本机 IPv6 (${VPS_IPV6})${plain}"
+                        else
+                            ok_v6=0
+                            echo -e "  ${yellow}[未就绪] ${rec_v6} 当前解析 (${DOM_IP4:-无}/${DOM_IP6:-无}) 并非仅指向本机 IPv6 (${VPS_IPV6})${plain}"
+                        fi
+                    fi
+                    if [ "$ok_v4" -eq 1 ] && [ "$ok_v6" -eq 1 ]; then
                         break
                     fi
-                    def_v6_is_dom=0
-                    def_v6_disp="$VPS_IPV6"
+                    read -p "  请添加/等待 DNS 生效后 [直接回车重测 / 输入 n 改用裸 IP / 输入 y 强用默认子域名]: " retry_rec
+                    if [[ "$retry_rec" =~ ^[Nn]$ ]]; then
+                        break
+                    elif [[ "$retry_rec" =~ ^[Yy]$ ]]; then
+                        [ -z "$HOST_V4" ] && HOST_V4="$rec_v4"
+                        [ -z "$HOST_V6" ] && HOST_V6="$rec_v6"
+                        break
+                    fi
+                done
+            elif [ "$ds_choice" = "3" ]; then
+                if [ -z "$HOST_V4" ]; then
+                    local custom_v4=""
+                    while true; do
+                        read -p "$(echo -e "  IPv4 专属域名(仅 A 记录，如 v4.example.com) [回车用裸 IP: ${green}${VPS_IPV4}${plain}]: ")" custom_v4
+                        custom_v4=$(echo "$custom_v4" | xargs | tr '[:upper:]' '[:lower:]')
+                        [ -z "$custom_v4" ] && break
+                        if ! [[ "$custom_v4" =~ ^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}$ ]]; then
+                            echo -e "  ${red}[错误] 域名格式无效，请重新输入。${plain}"
+                            continue
+                        fi
+                        if is_domain_v4_only_for_vps "$custom_v4"; then
+                            HOST_V4="$custom_v4"
+                            echo -e "  ${green}[通过] ${HOST_V4} 仅解析到本机 IPv4 (${VPS_IPV4})${plain}"
+                            break
+                        else
+                            echo -e "  ${yellow}[警告] ${custom_v4} 解析结果 (${DOM_IP4:-无}/${DOM_IP6:-无}) 并非仅指向本机 IPv4 (${VPS_IPV4})${plain}"
+                            read -p "  仍强制使用该域名吗？(y/N): " force_v4
+                            if [[ "$force_v4" =~ ^[Yy]$ ]]; then
+                                HOST_V4="$custom_v4"
+                                break
+                            fi
+                        fi
+                    done
                 fi
-            done
+                if [ -z "$HOST_V6" ]; then
+                    local custom_v6=""
+                    while true; do
+                        read -p "$(echo -e "  IPv6 专属域名(仅 AAAA 记录，如 v6.example.com) [回车用裸 IP: ${green}${VPS_IPV6}${plain}]: ")" custom_v6
+                        custom_v6=$(echo "$custom_v6" | xargs | tr '[:upper:]' '[:lower:]')
+                        [ -z "$custom_v6" ] && break
+                        if ! [[ "$custom_v6" =~ ^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}$ ]]; then
+                            echo -e "  ${red}[错误] 域名格式无效，请重新输入。${plain}"
+                            continue
+                        fi
+                        if is_domain_v6_only_for_vps "$custom_v6"; then
+                            HOST_V6="$custom_v6"
+                            echo -e "  ${green}[通过] ${HOST_V6} 仅解析到本机 IPv6 (${VPS_IPV6})${plain}"
+                            break
+                        else
+                            echo -e "  ${yellow}[警告] ${custom_v6} 解析结果 (${DOM_IP4:-无}/${DOM_IP6:-无}) 并非仅指向本机 IPv6 (${VPS_IPV6})${plain}"
+                            read -p "  仍强制使用该域名吗？(y/N): " force_v6
+                            if [[ "$force_v6" =~ ^[Yy]$ ]]; then
+                                HOST_V6="$custom_v6"
+                                break
+                            fi
+                        fi
+                    done
+                fi
+            fi
+
+            [ -z "$HOST_V4" ] && HOST_V4="$VPS_IPV4"
+            [ -z "$HOST_V6" ] && HOST_V6="$VPS_IPV6"
         fi
 
         CONNECT_HOST="$HOST_V4"
@@ -1649,6 +1708,62 @@ install_xray() {
             CONNECT_HOST="$SNI"
             echo -e "链接策略: ${cyan}优先走域名 (${CONNECT_HOST})${plain}"
         fi
+    fi
+
+    # ---- 步骤 2c: 服务端出站 IP 优先级（针对 Google IPv4 绕路 / IPv6 更快的场景） ----
+    local OUT_STRATEGY="AsIs"
+    if [ "$IS_DUAL_STACK" -eq 1 ]; then
+        echo ""
+        echo -e "${cyan}正在检测服务端出站到 Google 的 IPv4 / IPv6 延迟...${plain}"
+        local v4_probe="" v6_probe="" v4_tcp="" v4_tot="" v6_tcp="" v6_tot=""
+        if v4_probe=$(probe_outbound_ms -4); then
+            read -r v4_tcp v4_tot <<< "$v4_probe"
+            echo -e "  IPv4 出站 (Google): TCP ${v4_tcp} ms | 总耗时 ${v4_tot} ms"
+        else
+            echo -e "  IPv4 出站 (Google): ${red}超时/不可用${plain}"
+        fi
+        if v6_probe=$(probe_outbound_ms -6); then
+            read -r v6_tcp v6_tot <<< "$v6_probe"
+            echo -e "  IPv6 出站 (Google): TCP ${v6_tcp} ms | 总耗时 ${v6_tot} ms"
+        else
+            echo -e "  IPv6 出站 (Google): ${red}超时/不可用${plain}"
+        fi
+
+        local def_out_opt="1"
+        if [ "$OLD_OUT_STRATEGY" = "UseIPv6v4" ]; then
+            def_out_opt="2"
+        elif [ "$OLD_OUT_STRATEGY" = "UseIPv4v6" ]; then
+            def_out_opt="3"
+        fi
+
+        if [ -n "$v6_tcp" ] && [ -z "$v4_tcp" ]; then
+            def_out_opt="2"
+            echo -e "  ${green}建议: IPv4 不可用，优先使用 IPv6 (UseIPv6v4)${plain}"
+        elif [ -n "$v4_tcp" ] && [ -z "$v6_tcp" ]; then
+            def_out_opt="3"
+            echo -e "  ${green}建议: IPv6 不可用，优先使用 IPv4 (UseIPv4v6)${plain}"
+        elif [ -n "$v4_tcp" ] && [ -n "$v6_tcp" ]; then
+            if [ $((v6_tcp + 30)) -le "$v4_tcp" ] || [ $((v6_tot * 2)) -le "$v4_tot" ]; then
+                def_out_opt="2"
+                echo -e "  ${green}建议: IPv6 到 Google 明显更快，推荐选 2 (UseIPv6v4，仅 IPv4 站点仍自动回退)${plain}"
+            elif [ $((v4_tcp + 30)) -le "$v6_tcp" ] || [ $((v4_tot * 2)) -le "$v6_tot" ]; then
+                def_out_opt="3"
+                echo -e "  ${green}建议: IPv4 到 Google 明显更快，推荐选 3 (UseIPv4v6)${plain}"
+            fi
+        fi
+
+        echo -e "  [${green}1${plain}] 系统默认 (AsIs)"
+        echo -e "  [${green}2${plain}] 优先 IPv6，自动回退 IPv4 (UseIPv6v4)"
+        echo -e "  [${green}3${plain}] 优先 IPv4，自动回退 IPv6 (UseIPv4v6)"
+        local out_opt
+        read -p "  请选择服务端出站 IP 策略 [默认: ${def_out_opt}]: " out_opt
+        out_opt=${out_opt:-$def_out_opt}
+        case "$out_opt" in
+            2) OUT_STRATEGY="UseIPv6v4" ;;
+            3) OUT_STRATEGY="UseIPv4v6" ;;
+            *) OUT_STRATEGY="AsIs" ;;
+        esac
+        echo -e "  已选出站策略: ${green}${OUT_STRATEGY}${plain}"
     fi
 
     # ---- 步骤 3: 默认检测冲突并随机生成/推荐端口，同时支持用户手动指定 ----
@@ -1725,6 +1840,7 @@ install_xray() {
         --arg sni "$SNI" \
         --arg priv "$PRIVATE_KEY" \
         --arg sid "$SHORT_ID" \
+        --arg out_strategy "$OUT_STRATEGY" \
         '(
           {
             port: $port,
@@ -1767,9 +1883,13 @@ install_xray() {
               [ ($base + { listen: $listen }) ]
             end
           ),
-          outbounds: [
-            { protocol: "freedom", tag: "direct" }
-          ]
+          outbounds: (
+            if $out_strategy == "AsIs" then
+              [ { protocol: "freedom", tag: "direct" } ]
+            else
+              [ { protocol: "freedom", tag: "direct", streamSettings: { sockopt: { domainStrategy: $out_strategy } } } ]
+            end
+          )
         }' > "$CONFIG_FILE"
 
     chmod 644 "$CONFIG_FILE"
@@ -1845,6 +1965,7 @@ install_xray() {
         printf 'XRAY_SUB_TOKEN=%q\n' "$SUB_TOKEN"
         printf 'XRAY_SUB_URL=%q\n' "$SUB_URL"
         printf 'XRAY_USE_LOCAL_CADDY=%q\n' "$USING_LOCAL_CADDY"
+        printf 'XRAY_OUT_STRATEGY=%q\n' "$OUT_STRATEGY"
         printf 'XRAY_FLOW=%q\n' "$FLOW_VAL"
         printf 'XRAY_FP=%q\n' "$FP"
     } > "$CACHE_FILE"
@@ -1881,6 +2002,9 @@ show_link() {
     fi
     echo -e " 连接端口  : ${green}${XRAY_PORT}${plain}"
     echo -e " 伪装域名  : ${green}${XRAY_SNI}${plain}"
+    if [ -n "${XRAY_OUT_STRATEGY:-}" ] && [ "${XRAY_OUT_STRATEGY}" != "AsIs" ]; then
+        echo -e " 出站策略  : ${green}${XRAY_OUT_STRATEGY}${plain}"
+    fi
     echo -e " 用户 UUID : ${green}${XRAY_UUID}${plain}"
     echo -e " 公钥 PBK  : ${green}${XRAY_PBK}${plain}"
     echo -e " 短身份码  : ${green}${XRAY_SID}${plain}"
