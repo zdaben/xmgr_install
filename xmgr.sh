@@ -294,7 +294,8 @@ dns_provider_label() {
     case "$1" in
         1.1.1.1|1.0.0.1|2606:4700:4700::1111|2606:4700:4700::1001) echo "Cloudflare" ;;
         8.8.8.8|8.8.4.4|2001:4860:4860::8888|2001:4860:4860::8844) echo "Google" ;;
-        9.9.9.9|2620:fe::fe)                                       echo "Quad9" ;;
+        9.9.9.10|149.112.112.10|2620:fe::10|2620:fe::fe:10)        echo "Quad9无过滤" ;;
+        9.9.9.9|149.112.112.112|2620:fe::fe)                       echo "Quad9(带拦截)" ;;
         *)
             if is_private_dns_ip "$1"; then
                 echo "内网 DNS"
@@ -453,16 +454,19 @@ check_and_optimize_dns() {
     local cur_servers=()
     mapfile -t cur_servers < <(get_current_dns_servers)
 
-    local candidates=()
+    local primary_candidates=()
+    local fallback_candidates=()
     if [ "$has_v4" -eq 1 ]; then
-        candidates+=("1.1.1.1" "1.0.0.1" "8.8.8.8" "8.8.4.4" "9.9.9.9")
+        primary_candidates+=("1.1.1.1" "1.0.0.1" "8.8.8.8" "8.8.4.4")
+        fallback_candidates+=("9.9.9.10")
     fi
     if [ "$has_v6" -eq 1 ]; then
-        candidates+=("2606:4700:4700::1111" "2001:4860:4860::8888" "2620:fe::fe")
+        primary_candidates+=("2606:4700:4700::1111" "2001:4860:4860::8888")
+        fallback_candidates+=("2620:fe::10")
     fi
 
     [ "$caller" = "standalone" ] && echo ""
-    echo -e "${cyan}正在检测当前系统 DNS 与主流公共 DNS 的实际解析延迟...${plain}"
+    echo -e "${cyan}正在检测当前系统 DNS 与 Cloudflare / Google DNS 的实际解析延迟...${plain}"
 
     local cur_primary="" cur_best_ms="" cur_dns ms has_private_dns=0
     declare -A measured_map=()
@@ -485,8 +489,8 @@ check_and_optimize_dns() {
         echo -e "  当前 DNS: ${red}未检测到有效配置${plain}"
     fi
 
-    local cand ranked_lines=""
-    for cand in "${candidates[@]}"; do
+    local cand cand_label primary_ranked_lines="" cf_best_ms="" google_best_ms=""
+    for cand in "${primary_candidates[@]}"; do
         if [ -n "${measured_map[$cand]+x}" ]; then
             ms="${measured_map[$cand]}"
         elif ms=$(measure_dns_ms "$cand"); then
@@ -495,44 +499,106 @@ check_and_optimize_dns() {
             [ "$caller" = "standalone" ] && echo -e "  候选 DNS: ${cand} ($(dns_provider_label "$cand")) -> ${red}超时/不可用${plain}"
             continue
         fi
-        [ "$caller" = "standalone" ] && echo -e "  候选 DNS: ${cand} ($(dns_provider_label "$cand")) -> ${cyan}${ms} ms${plain}"
-        ranked_lines+="${ms} ${cand}"$'\n'
+        cand_label=$(dns_provider_label "$cand")
+        [ "$caller" = "standalone" ] && echo -e "  候选 DNS: ${cand} (${cand_label}) -> ${cyan}${ms} ms${plain}"
+        primary_ranked_lines+="${ms} ${cand}"$'\n'
+        if [ "$cand_label" = "Cloudflare" ]; then
+            if [ -z "$cf_best_ms" ] || [ "$ms" -lt "$cf_best_ms" ]; then
+                cf_best_ms="$ms"
+            fi
+        elif [ "$cand_label" = "Google" ]; then
+            if [ -z "$google_best_ms" ] || [ "$ms" -lt "$google_best_ms" ]; then
+                google_best_ms="$ms"
+            fi
+        fi
     done
 
-    if [ -z "$ranked_lines" ]; then
-        echo -e "${yellow}[提示] 所有候选公共 DNS 均不可达，保持现有 DNS 配置不变。${plain}"
+    local slow_threshold_ms=50
+    local cf_slow=1 google_slow=1
+    [ -n "$cf_best_ms" ] && [ "$cf_best_ms" -lt "$slow_threshold_ms" ] && cf_slow=0
+    [ -n "$google_best_ms" ] && [ "$google_best_ms" -lt "$slow_threshold_ms" ] && google_slow=0
+
+    local fallback_ranked_lines=""
+    if [ "$cf_slow" -eq 1 ] && [ "$google_slow" -eq 1 ]; then
+        [ "$caller" = "standalone" ] && echo -e "  ${yellow}[兜底] Cloudflare 与 Google 均不可用或延迟 ≥ ${slow_threshold_ms} ms，正在检测 Quad9 无过滤兜底 DNS...${plain}"
+        for cand in "${fallback_candidates[@]}"; do
+            if [ -n "${measured_map[$cand]+x}" ]; then
+                ms="${measured_map[$cand]}"
+            elif ms=$(measure_dns_ms "$cand"); then
+                measured_map["$cand"]="$ms"
+            else
+                [ "$caller" = "standalone" ] && echo -e "  兜底 DNS: ${cand} ($(dns_provider_label "$cand")) -> ${red}超时/不可用${plain}"
+                continue
+            fi
+            [ "$caller" = "standalone" ] && echo -e "  兜底 DNS: ${cand} ($(dns_provider_label "$cand")) -> ${cyan}${ms} ms${plain}"
+            fallback_ranked_lines+="${ms} ${cand}"$'\n'
+        done
+    elif [ "$caller" = "standalone" ]; then
+        echo -e "  ${green}[说明] Cloudflare / Google 已有低延迟可用节点（< ${slow_threshold_ms} ms），未启用 Quad9 兜底。${plain}"
+    fi
+
+    if [ -z "$primary_ranked_lines" ] && [ -z "$fallback_ranked_lines" ]; then
+        echo -e "${yellow}[提示] 所有候选公共 DNS（Cloudflare/Google/Quad9 无过滤）均不可达，保持现有 DNS 配置不变。${plain}"
         return 0
     fi
 
-    local best_list=()
-    mapfile -t best_list < <(printf '%s' "$ranked_lines" | grep -v '^$' | sort -n -k1,1 | awk '!seen[$2]++')
-    local best1_ms best1 best1_label best2_ms="" best2=""
-    read -r best1_ms best1 <<< "${best_list[0]}"
-    best1_label=$(dns_provider_label "$best1")
-    local idx cand_ms cand_ip cand_label
-    for (( idx=1; idx<${#best_list[@]}; idx++ )); do
-        read -r cand_ms cand_ip <<< "${best_list[$idx]}"
-        cand_label=$(dns_provider_label "$cand_ip")
-        if [ "$cand_label" != "$best1_label" ]; then
-            best2_ms="$cand_ms"
-            best2="$cand_ip"
-            break
-        fi
-    done
-    # 若所有可达候选均为同一厂商，则回退使用次快的候选
-    if [ -z "$best2" ] && [ ${#best_list[@]} -ge 2 ]; then
-        read -r best2_ms best2 <<< "${best_list[1]}"
+    local primary_best_list=() fallback_best_list=()
+    if [ -n "$primary_ranked_lines" ]; then
+        mapfile -t primary_best_list < <(printf '%s' "$primary_ranked_lines" | grep -v '^$' | sort -n -k1,1 | awk '!seen[$2]++')
+    fi
+    if [ -n "$fallback_ranked_lines" ]; then
+        mapfile -t fallback_best_list < <(printf '%s' "$fallback_ranked_lines" | grep -v '^$' | sort -n -k1,1 | awk '!seen[$2]++')
     fi
 
-    local need_switch=0 reason=""
+    local use_quad9=0 p_ms p_ip q_ms q_ip
+    if [ ${#primary_best_list[@]} -eq 0 ]; then
+        use_quad9=1
+    elif [ ${#fallback_best_list[@]} -gt 0 ]; then
+        read -r p_ms p_ip <<< "${primary_best_list[0]}"
+        read -r q_ms q_ip <<< "${fallback_best_list[0]}"
+        if [ $((p_ms - q_ms)) -ge 15 ] || [ $((q_ms * 2)) -le "$p_ms" ]; then
+            use_quad9=1
+        fi
+    fi
+
+    local best1_ms best1 best1_label best2_ms="" best2=""
+    if [ "$use_quad9" -eq 1 ]; then
+        read -r best1_ms best1 <<< "${fallback_best_list[0]}"
+        best1_label=$(dns_provider_label "$best1")
+        if [ ${#primary_best_list[@]} -gt 0 ]; then
+            read -r best2_ms best2 <<< "${primary_best_list[0]}"
+        elif [ ${#fallback_best_list[@]} -ge 2 ]; then
+            read -r best2_ms best2 <<< "${fallback_best_list[1]}"
+        fi
+    else
+        read -r best1_ms best1 <<< "${primary_best_list[0]}"
+        best1_label=$(dns_provider_label "$best1")
+        local idx cand_ms cand_ip
+        for (( idx=1; idx<${#primary_best_list[@]}; idx++ )); do
+            read -r cand_ms cand_ip <<< "${primary_best_list[$idx]}"
+            cand_label=$(dns_provider_label "$cand_ip")
+            if [ "$cand_label" != "$best1_label" ]; then
+                best2_ms="$cand_ms"
+                best2="$cand_ip"
+                break
+            fi
+        done
+        # 若仅 Cloudflare 或仅 Google 可达，则回退使用同厂商次快节点
+        if [ -z "$best2" ] && [ ${#primary_best_list[@]} -ge 2 ]; then
+            read -r best2_ms best2 <<< "${primary_best_list[1]}"
+        fi
+    fi
+
+    local need_switch=0 reason="" quad9_note=""
+    [ "$use_quad9" -eq 1 ] && quad9_note="（Cloudflare/Google 均不可用或延迟偏高，已触发 Quad9 无过滤兜底）"
     if [ -z "$cur_best_ms" ]; then
         need_switch=1
-        reason="当前系统 DNS 不可用或解析超时，建议切换至 ${best1} (${best1_ms} ms)"
+        reason="当前系统 DNS 不可用或解析超时，建议切换至 ${best1} (${best1_ms} ms)${quad9_note}"
     elif [ "$best1" != "$cur_primary" ]; then
         if { [ "$cur_best_ms" -ge 30 ] && [ $((cur_best_ms - best1_ms)) -ge 15 ]; } \
             || { [ $((best1_ms * 2)) -le "$cur_best_ms" ] && [ $((cur_best_ms - best1_ms)) -ge 10 ]; }; then
             need_switch=1
-            reason="当前 DNS (${cur_primary}: ${cur_best_ms} ms) 延迟偏高，检测到更低延迟 DNS ${best1} (${best1_ms} ms)"
+            reason="当前 DNS (${cur_primary}: ${cur_best_ms} ms) 延迟偏高，检测到更低延迟 DNS ${best1} (${best1_ms} ms)${quad9_note}"
         fi
     fi
 
